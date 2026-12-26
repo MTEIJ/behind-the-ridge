@@ -1,0 +1,361 @@
+import { Slider, Switch, LineEdit, Button, Palette } from "std-widgets.slint";
+import "../assets/fonts/outfit-400.ttf";
+import "../assets/fonts/outfit-500.ttf";
+import "../assets/fonts/clock-big-shoulders.ttf";
+import "../assets/fonts/clock-unbounded.ttf";
+import "../assets/fonts/clock-anton.ttf";
+import "../assets/fonts/clock-outfit.ttf";
+import "../assets/fonts/clock-limelight.ttf";
+
+/// One character of the preview clock; x and y are the middle of its box in u (1% of the photo's width).
+export struct Cell { ch: string, x: float, y: float }
+export struct Wall { name: string, picture: image }
+export struct Found { name: string, region: string }
+
+global Look {
+    out property <color> back: #0f1719;
+    out property <color> card: #182326;
+    out property <color> field: #233236;
+    out property <color> hover: #2d4045;
+    out property <color> text: #e6efec;
+    out property <color> soft: #9db0aa;
+    out property <brush> accent: Palette.accent-background;
+}
+
+component Label inherits Text {
+    color: Look.text;
+    font-size: 14px;
+    vertical-alignment: center;
+}
+component Heading inherits Text {
+    color: Look.text;
+    font-size: 16px;
+    font-weight: 500;
+}
+component Card inherits Rectangle {
+    background: Look.card;
+    border-radius: 10px;
+    vertical-stretch: 0;
+    VerticalLayout { padding: 14px; padding-top: 12px; padding-bottom: 12px; spacing: 6px; @children }
+}
+component Row inherits HorizontalLayout {
+    in property <string> label;
+    height: 34px;
+    spacing: 12px;
+    Label { text: root.label; horizontal-stretch: 1; overflow: elide; }
+    VerticalLayout { alignment: center; horizontal-stretch: 0; @children }
+}
+component SlideRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <float> low;
+    in property <float> high;
+    in property <string> unit;
+    in-out property <float> value;
+    callback changed(float);
+    height: 34px;
+    spacing: 12px;
+    Label { text: root.label; width: 78px; overflow: elide; }
+    VerticalLayout {
+        alignment: center;
+        horizontal-stretch: 1;
+        Slider {
+            minimum: root.low;
+            maximum: root.high;
+            value <=> root.value;
+            changed(v) => { root.changed(v); }
+        }
+    }
+    Label { text: round(root.value) + root.unit; width: 46px; horizontal-alignment: right; color: Look.soft; }
+}
+component SwitchRow inherits Row {
+    in-out property <bool> on;
+    callback toggled(bool);
+    Switch { checked <=> root.on; toggled => { root.toggled(self.checked); } }
+}
+/// Buttons of which one is on.
+component Choice inherits Rectangle {
+    in property <[string]> options;
+    in property <int> current;
+    callback chosen(int);
+    background: Look.field;
+    border-radius: 7px;
+    height: 30px;
+    HorizontalLayout {
+        padding: 2px;
+        for name[i] in root.options: Rectangle {
+            border-radius: 5px;
+            background: i == root.current ? Look.accent : hit.has-hover ? Look.hover : transparent;
+            animate background { duration: 120ms; }
+            HorizontalLayout {
+                padding-left: 12px; padding-right: 12px;
+                Text { text: name; font-size: 13px; vertical-alignment: center; color: i == root.current ? Palette.accent-foreground : Look.text; }
+            }
+            hit := TouchArea { mouse-cursor: pointer; clicked => { root.chosen(i); } }
+        }
+    }
+}
+/// A tile that can be picked with the mouse or the keyboard.
+component Tile inherits Rectangle {
+    in property <bool> on;
+    in property <string> name;
+    callback picked();
+    property <bool> focused: keys.has-focus;
+    border-radius: 8px;
+    clip: true;
+    accessible-role: button;
+    accessible-label: root.name;
+    accessible-checked: root.on;
+    accessible-action-default => { root.picked(); }
+    background: hit.has-hover ? Look.hover : Look.field;
+    @children
+    Rectangle {
+        border-radius: root.border-radius;
+        border-width: root.on ? 2.5px : hit.has-hover || root.focused ? 1.5px : 0px;
+        border-color: root.on ? Look.accent : Look.soft;
+    }
+    keys := FocusScope {
+        key-pressed(e) => { if (e.text == " " || e.text == Key.Return) { root.picked(); return accept; } return reject; }
+        hit := TouchArea { mouse-cursor: pointer; clicked => { root.picked(); keys.focus(); } }
+    }
+}
+
+export component SettingsWindow inherits Window {
+    title: "Behind the Ridge settings";
+    icon: @image-url("../assets/icon.png");
+    preferred-width: 1080px;
+    preferred-height: 668px;
+    min-width: 940px;
+    min-height: 640px;
+    background: Look.back;
+    default-font-family: "Ridge Text";
+    default-font-size: 14px;
+
+    in property <bool> nl;
+    in property <string> version;
+    // Preview
+    in property <image> sky;
+    in property <image> front;
+    in property <float> tall: 66.7;
+    in property <float> low;
+    in property <float> shift;
+    in property <[Cell]> cells;
+    in property <float> em: 20;
+    in property <brush> ink;
+    in property <string> date;
+    in property <float> date-x;
+    in property <float> date-y;
+    in property <brush> date-ink;
+    in property <bool> music-now;
+    // Settings
+    in property <[Wall]> walls;
+    in-out property <int> wall;
+    in-out property <int> font;
+    in-out property <float> clock-size: 100;
+    in-out property <float> opacity-percent: 40;
+    in-out property <float> clock-height;
+    in-out property <int> tint;
+    in property <[color]> tints;
+    in-out property <bool> hours24: true;
+    in-out property <bool> glow: true;
+    in-out property <float> strength: 50;
+    in-out property <bool> weather: true;
+    in-out property <string> city;
+    in property <[Found]> found;
+    in property <string> note;
+    in-out property <bool> main-only;
+    in-out property <bool> autostart;
+
+    callback edited();
+    callback search(string);
+    callback place(int);
+    callback set-autostart(bool);
+    callback set-language(int);
+    callback reset();
+    callback open-folder();
+    callback quit();
+
+    property <[string]> faces: ["Ridge Shoulders", "Ridge Unbounded", "Ridge Anton", "Ridge Thin", "Ridge Limelight"];
+    property <[string]> face-names: ["Big Shoulders", "Unbounded", "Anton", "Outfit", "Limelight"];
+    property <[length]> face-sizes: [30px, 19px, 25px, 27px, 23px];
+
+    HorizontalLayout {
+        padding: 20px;
+        spacing: 20px;
+
+        VerticalLayout {
+            spacing: 14px;
+            horizontal-stretch: 1;
+
+            preview := Rectangle {
+                property <length> u: max(self.width / 100, self.height / 56.25);
+                vertical-stretch: 1;
+                min-height: 300px;
+                border-radius: 10px;
+                clip: true;
+                background: black;
+                Rectangle {
+                    x: (parent.width - 100 * preview.u) / 2;
+                    y: -root.shift * preview.u;
+                    width: 100 * preview.u;
+                    height: root.tall * preview.u;
+                    Image { source: root.sky; width: 100%; height: 100%; image-fit: fill; }
+                    Text {
+                        text: root.date;
+                        x: root.date-x * preview.u - self.width / 2;
+                        y: root.date-y * preview.u;
+                        font-size: 1.5 * preview.u;
+                        color: root.date-ink;
+                    }
+                    for c in root.cells: Text {
+                        // The font's line, centred in the 1 em box, puts the baseline where the wallpaper has it.
+                        text: c.ch;
+                        x: c.x * preview.u - self.width / 2;
+                        y: c.y * preview.u - self.height / 2;
+                        font-family: root.faces[root.font];
+                        font-size: root.em * preview.u;
+                        color: root.ink;
+                    }
+                    Image {
+                        source: root.front;
+                        y: root.low * preview.u;
+                        width: 100%;
+                        height: parent.height - self.y;
+                        image-fit: fill;
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                height: 66px;
+                spacing: 8px;
+                for w[i] in root.walls: Tile {
+                    on: i == root.wall;
+                    name: w.name;
+                    picked => { root.wall = i; root.edited(); }
+                    Image { source: w.picture; width: 100%; height: 100%; image-fit: cover; }
+                }
+            }
+            Label { text: root.walls[root.wall].name; color: Look.soft; height: 16px; }
+
+            Card {
+                Row {
+                    label: root.nl ? "Taal" : "Language";
+                    Choice { options: ["English", "Nederlands"]; current: root.nl ? 1 : 0; chosen(i) => { root.set-language(i); } }
+                }
+                Row {
+                    label: root.nl ? "Klok tonen op" : "Show clock on";
+                    Choice {
+                        options: root.nl ? ["Alle schermen", "Alleen hoofdscherm"] : ["All monitors", "Main monitor only"];
+                        current: root.main-only ? 1 : 0;
+                        chosen(i) => { root.main-only = i == 1; root.edited(); }
+                    }
+                }
+                SwitchRow {
+                    label: root.nl ? "Starten met Windows" : "Start with Windows";
+                    on <=> root.autostart;
+                    toggled(v) => { root.set-autostart(v); }
+                }
+            }
+        }
+
+        VerticalLayout {
+            width: 380px;
+            horizontal-stretch: 0;
+            spacing: 8px;
+            alignment: start;
+
+            Heading { text: root.nl ? "Klok" : "Clock"; }
+            Card {
+                HorizontalLayout {
+                    height: 50px;
+                    spacing: 6px;
+                    for f[i] in root.faces: Tile {
+                        on: i == root.font;
+                        name: root.face-names[i];
+                        picked => { root.font = i; root.edited(); }
+                        Text { text: "12"; font-family: f; font-size: root.face-sizes[i]; color: Look.text; horizontal-alignment: center; vertical-alignment: center; }
+                    }
+                }
+                SlideRow { label: root.nl ? "Grootte" : "Size"; low: 50; high: 120; unit: "%"; value <=> root.clock-size; changed => { root.edited(); } }
+                SlideRow { label: root.nl ? "Dekking" : "Opacity"; low: 5; high: 100; unit: "%"; value <=> root.opacity-percent; changed => { root.edited(); } }
+                SlideRow { label: root.nl ? "Hoogte" : "Height"; low: -60; high: 60; value <=> root.clock-height; changed => { root.edited(); } }
+                Row {
+                    label: root.nl ? "Kleur" : "Colour";
+                    HorizontalLayout {
+                        spacing: 7px;
+                        Choice { options: ["Auto"]; current: root.tint; chosen => { root.tint = 0; root.edited(); } }
+                        for c[i] in root.tints: VerticalLayout {
+                            alignment: center;
+                            Tile {
+                                width: 26px; height: 26px; border-radius: 13px;
+                                on: root.tint == i + 1;
+                                name: (root.nl ? "Kleur " : "Colour ") + (i + 1);
+                                picked => { root.tint = i + 1; root.edited(); }
+                                Rectangle { background: c; border-radius: 13px; }
+                            }
+                        }
+                    }
+                }
+                SwitchRow { label: root.nl ? "24-uursklok" : "24-hour clock"; on <=> root.hours24; toggled => { root.edited(); } }
+            }
+
+            Heading { text: root.nl ? "Muziekgloed" : "Music glow"; }
+            Card {
+                SwitchRow { label: root.nl ? "Gloed bij muziek" : "Glow when music plays"; on <=> root.glow; toggled => { root.edited(); } }
+                SlideRow { label: root.nl ? "Sterkte" : "Strength"; low: 5; high: 100; unit: "%"; value <=> root.strength; changed => { root.edited(); } }
+            }
+
+            Heading { text: root.nl ? "Weer" : "Weather"; }
+            Card {
+                SwitchRow { label: root.nl ? "Weer tonen" : "Show weather"; on <=> root.weather; toggled => { root.edited(); } }
+                HorizontalLayout {
+                    height: 34px;
+                    spacing: 12px;
+                    Label { text: root.nl ? "Plaats" : "City"; width: 78px; }
+                    field := LineEdit {
+                        enabled: root.weather;
+                        text <=> root.city;
+                        placeholder-text: root.nl ? "Zoek een plaats" : "Search for a city";
+                        edited(t) => { root.search(t); }
+                    }
+                }
+            }
+            HorizontalLayout {
+                padding-top: 6px;
+                spacing: 8px;
+                Button { text: root.nl ? "Standaard" : "Reset"; clicked => { root.reset(); } }
+                Button { text: root.nl ? "Gegevensmap" : "Data folder"; clicked => { root.open-folder(); } }
+                Button { text: root.nl ? "Achtergrond stoppen" : "Quit wallpaper"; clicked => { root.quit(); } }
+            }
+            Label { text: root.version; color: Look.soft; font-size: 12px; }
+        }
+    }
+
+    // Search results, above the city field so they always fit.
+    if root.found.length > 0 || root.note != "": Rectangle {
+        x: field.absolute-position.x;
+        y: field.absolute-position.y - self.height - 6px;
+        width: field.width;
+        height: list.preferred-height;
+        background: Look.field;
+        border-radius: 8px;
+        drop-shadow-blur: 18px;
+        drop-shadow-color: #000000a0;
+        list := VerticalLayout {
+            padding: 5px;
+            if root.note != "": Text { text: root.note; color: Look.soft; font-size: 13px; wrap: word-wrap; }
+            for f[i] in root.found: Rectangle {
+                height: 42px;
+                border-radius: 6px;
+                background: over.has-hover ? Look.hover : transparent;
+                VerticalLayout {
+                    padding-left: 10px; padding-right: 10px;
+                    alignment: center;
+                    Text { text: f.name; color: Look.text; font-size: 14px; overflow: elide; }
+                    Text { text: f.region; color: Look.soft; font-size: 12px; overflow: elide; }
+                }
+                over := TouchArea { mouse-cursor: pointer; clicked => { root.place(i); } }
+            }
+        }
+    }
+}

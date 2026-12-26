@@ -1,0 +1,398 @@
+//! Draws one monitor with Direct2D. All sizes are in `u`: 1% of the width of the (cover-fitted) photo.
+use crate::{audio::BANDS, config::Config, data, scenes::{hex, Scene, SCENES}};
+use image::{imageops, RgbaImage};
+use std::collections::HashMap;
+use ttf_parser::{Face, GlyphId, OutlineBuilder};
+use windows::core::{Interface, Result};
+use windows::Foundation::Numerics::Matrix3x2;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::{Direct2D::{Common::*, *}, Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM};
+
+
+pub struct ClockFont { pub data: &'static [u8], pub size: f32, pub digit: f32, pub colon: f32, pub nudge: f32, pub colon_up: f32 }
+const fn cf(data: &'static [u8], size: f32, digit: f32, colon: f32, nudge: f32, colon_up: f32) -> ClockFont {
+    ClockFont { data, size, digit, colon, nudge, colon_up }
+}
+pub static CLOCKS: [ClockFont; 5] = [
+    cf(include_bytes!("../assets/fonts/clock-big-shoulders.ttf"), 26.5, 0.44, 0.23, -0.035, 0.16),
+    cf(include_bytes!("../assets/fonts/clock-unbounded.ttf"), 15.5, 0.87, 0.36, 0.2, 0.0),
+    cf(include_bytes!("../assets/fonts/clock-anton.ttf"), 20.5, 0.5, 0.26, 0.03, 0.0),
+    cf(include_bytes!("../assets/fonts/clock-outfit.ttf"), 23.0, 0.6, 0.24, -0.02, 0.0),
+    cf(include_bytes!("../assets/fonts/clock-limelight.ttf"), 20.0, 0.67, 0.3, 0.09, 0.0),
+];
+static LIGHT: &[u8] = include_bytes!("../assets/fonts/outfit-300.ttf");
+pub static REGULAR: &[u8] = include_bytes!("../assets/fonts/outfit-400.ttf");
+pub static MEDIUM: &[u8] = include_bytes!("../assets/fonts/outfit-500.ttf");
+
+/// The sky, and everything in front of the clock, at full size; decoded once per (re)build of the windows.
+pub struct Photo { pub scene: usize, pub sky: RgbaImage, pub front: RgbaImage, /** The front starts at this row. */ pub low: u32 }
+impl Photo {
+    /// Height in u.
+    pub fn tall(&self) -> f32 { 100.0 * self.sky.height() as f32 / self.sky.width() as f32 }
+    pub fn low_top(&self) -> f32 { 100.0 * self.low as f32 / self.sky.width() as f32 }
+    pub fn decode(scene: usize) -> image::ImageResult<Photo> {
+        let s = &SCENES[scene];
+        let mut sky = image::load_from_memory(s.photo)?.into_rgba8();
+        for p in sky.pixels_mut() { p.0.swap(0, 2) } // Direct2D wants BGRA
+        // The front is the same photo seen through a mask. Without a clock in between, the two add up to exactly
+        // the original picture, so no edge can show around the trees.
+        let mask = image::load_from_memory(s.mask)?.into_luma8();
+        let low = mask.rows().position(|mut r| r.any(|p| p[0] > 0)).unwrap_or(0) as u32;
+        let front = RgbaImage::from_fn(sky.width(), sky.height() - low, |x, y| {
+            let (p, a) = (sky.get_pixel(x, y + low), mask.get_pixel(x, y + low)[0] as u32);
+            let m = |v: u8| ((v as u32 * a + 127) / 255) as u8;
+            image::Rgba([m(p[0]), m(p[1]), m(p[2]), a as u8])
+        });
+        Ok(Photo { scene, sky, front, low })
+    }
+}
+
+/// What to draw; everything that can change from frame to frame.
+pub struct Frame<'a> {
+    pub cfg: &'a Config, pub time: &'a str, pub date: &'a str,
+    /// The previous time and date while the new ones are coming in, and how far that is (0..1).
+    pub old: Option<(&'a str, &'a str, f32)>,
+    /// Seconds since the entrance began (large when it is long over), or 0..1 progress of the exit.
+    pub entered: f32, pub leaving: Option<f32>,
+    /// The previous wallpaper is still fading out: 0..1.
+    pub fading: Option<f32>,
+    /// Only the sky has changed since the previous frame.
+    pub sky_only: bool,
+    /// Just the photo, for monitors without a clock.
+    pub bare: bool,
+    pub weather: Option<data::Weather>, pub levels: [f32; BANDS],
+}
+impl Frame<'_> {
+    /// Presence 0..1 of the n-th element: they arrive one after another and leave together.
+    fn presence(&self, n: f32) -> f32 {
+        match self.leaving {
+            Some(p) => 1.0 - ease(p),
+            None => ease((self.entered - 0.3 - n * 0.13) / 1.3) // done after 2.3 s,
+        }
+    }
+}
+pub fn ease(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+struct Cell { ch: char, x: f32, shape: ID2D1PathGeometry }
+struct Clock { key: String, em: f32, cells: Vec<Cell>, brush: ID2D1LinearGradientBrush }
+
+/// The glow is computed on a small grid that covers the photo down to GLOW_H u, and drawn enlarged.
+const GLOW: (usize, usize) = (240, 96);
+const GLOW_H: f32 = 40.0;
+
+pub struct Renderer {
+    factory: ID2D1Factory, rt: ID2D1HwndRenderTarget, brush: ID2D1SolidColorBrush,
+    photo: Loaded, before: Option<Loaded>, text: HashMap<(usize, u32, String), (ID2D1PathGeometry, f32)>,
+    clocks: Vec<Clock>, glow: ID2D1Bitmap, size: (f32, f32),
+    /// Below 1 on narrow (portrait) screens, where the clock would not fit otherwise.
+    fit: f32,
+}
+/// A photo on the graphics card, fitted to this screen.
+struct Loaded { scene: &'static Scene, sky: ID2D1Bitmap, front: ID2D1Bitmap, skyline: Vec<f32>, u: f32, tall: f32, low_top: f32, origin: (f32, f32) }
+
+fn color(c: [f32; 3], a: f32) -> D2D1_COLOR_F { D2D1_COLOR_F { r: c[0], g: c[1], b: c[2], a } }
+fn mix(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] { std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t) }
+fn pt(x: f32, y: f32) -> D2D_POINT_2F { D2D_POINT_2F { x, y } }
+fn rect(l: f32, t: f32, w: f32, h: f32) -> D2D_RECT_F { D2D_RECT_F { left: l, top: t, right: l + w, bottom: t + h } }
+
+struct Pen<'a> { sink: &'a ID2D1GeometrySink, x: f32, y: f32, k: f32 }
+impl Pen<'_> { fn p(&self, x: f32, y: f32) -> D2D_POINT_2F { pt(self.x + x * self.k, self.y - y * self.k) } }
+impl OutlineBuilder for Pen<'_> {
+    fn move_to(&mut self, x: f32, y: f32) { unsafe { self.sink.BeginFigure(self.p(x, y), D2D1_FIGURE_BEGIN_FILLED) } }
+    fn line_to(&mut self, x: f32, y: f32) { unsafe { self.sink.AddLine(self.p(x, y)) } }
+    fn quad_to(&mut self, a: f32, b: f32, x: f32, y: f32) {
+        unsafe { self.sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT { point1: self.p(a, b), point2: self.p(x, y) }) }
+    }
+    fn curve_to(&mut self, a: f32, b: f32, c: f32, d: f32, x: f32, y: f32) {
+        unsafe { self.sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: self.p(a, b), point2: self.p(c, d), point3: self.p(x, y) }) }
+    }
+    fn close(&mut self) { unsafe { self.sink.EndFigure(D2D1_FIGURE_END_CLOSED) } }
+}
+
+/// Glyphs with their pen positions as one filled shape; y = 0 is the baseline.
+unsafe fn shape(f: &ID2D1Factory, face: &Face, size: f32, glyphs: &[(GlyphId, f32, f32)]) -> Result<ID2D1PathGeometry> {
+    let g = f.CreatePathGeometry()?;
+    let sink = g.Open()?;
+    sink.SetFillMode(D2D1_FILL_MODE_WINDING);
+    for &(id, x, y) in glyphs {
+        face.outline_glyph(id, &mut Pen { sink: &sink, x, y, k: size / face.units_per_em() as f32 });
+    }
+    sink.Close()?;
+    Ok(g)
+}
+/// Baseline offset inside a line box exactly one font size tall.
+fn baseline(face: &Face, size: f32) -> f32 {
+    let k = size / face.units_per_em() as f32;
+    let (a, d) = (face.ascender() as f32 * k, -face.descender() as f32 * k);
+    (size - a - d) / 2.0 + a
+}
+
+/// Height of the mountains and trees in every glow column, in u from the top, read from the pictures
+/// themselves and softened so that single treetops don't cut into the light.
+fn skyline(photo: &Photo) -> Vec<f32> {
+    let i = &photo.front;
+    let raw: Vec<f32> = (0..GLOW.0).map(|c| {
+        let x = ((c as f32 + 0.5) / GLOW.0 as f32 * i.width() as f32) as u32;
+        let y = (0..i.height()).find(|y| i.get_pixel(x, *y)[3] > 128).unwrap_or(i.height());
+        photo.low_top() + y as f32 / i.width() as f32 * 100.0
+    }).collect();
+    soften(&raw, 4)
+}
+fn soften(v: &[f32], r: usize) -> Vec<f32> {
+    let pass = |v: &[f32]| -> Vec<f32> {
+        (0..v.len()).map(|i| { let s = &v[i.saturating_sub(r)..(i + r + 1).min(v.len())]; s.iter().sum::<f32>() / s.len() as f32 }).collect()
+    };
+    pass(&pass(v))
+}
+
+unsafe fn load(rt: &ID2D1HwndRenderTarget, photo: &Photo, (w, h): (f32, f32)) -> Result<Loaded> {
+    let (scene, tall) = (&SCENES[photo.scene], photo.tall());
+    // Cover the screen, like the "Fill" setting of a normal wallpaper.
+    let u = w.max(h * 100.0 / tall) / 100.0;
+    let bitmap = |img: &RgbaImage| -> Result<ID2D1Bitmap> {
+        let k = 100.0 * u / img.width() as f32;
+        let small;
+        let i = if k < 0.99 {
+            small = imageops::resize(img, (img.width() as f32 * k).round() as u32, (img.height() as f32 * k).round() as u32, imageops::FilterType::CatmullRom);
+            &small
+        } else { img };
+        rt.CreateBitmap(D2D_SIZE_U { width: i.width(), height: i.height() }, Some(i.as_ptr().cast()), i.width() * 4, &D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0,
+        })
+    };
+    // Very wide screens keep the date in view, and narrow ones the clock.
+    let origin = ((w / 2.0 - scene.middle * u).clamp(w - 100.0 * u, 0.0), -((tall * u - h) * scene.anchor).min((scene.top - 4.5) * u).max(0.0));
+    Ok(Loaded { scene, sky: bitmap(&photo.sky)?, front: bitmap(&photo.front)?, skyline: skyline(photo), u, tall, low_top: photo.low_top(), origin })
+}
+
+pub fn width(font: &[u8], s: &str, size: f32) -> f32 {
+    let face = Face::parse(font, 0).expect("built-in font");
+    let units: u32 = s.chars().filter_map(|c| face.glyph_hor_advance(face.glyph_index(c)?)).map(u32::from).sum();
+    units as f32 * size / face.units_per_em() as f32
+}
+
+impl Renderer {
+    pub unsafe fn new(factory: &ID2D1Factory, hwnd: HWND, w: u32, h: u32, photo: &Photo) -> Result<Renderer> {
+        let bgra = D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED };
+        let rt = factory.CreateHwndRenderTarget(
+            &D2D1_RENDER_TARGET_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT { alphaMode: D2D1_ALPHA_MODE_IGNORE, ..bgra }, dpiX: 96.0, dpiY: 96.0, ..Default::default()
+            },
+            &D2D1_HWND_RENDER_TARGET_PROPERTIES {
+                hwnd, pixelSize: D2D_SIZE_U { width: w, height: h },
+                presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY | D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS,
+            },
+        )?;
+        let size = (w as f32, h as f32);
+        let photo = load(&rt, photo, size)?;
+        let glow = rt.CreateBitmap(D2D_SIZE_U { width: GLOW.0 as u32, height: GLOW.1 as u32 }, None, 0,
+            &D2D1_BITMAP_PROPERTIES { pixelFormat: bgra, dpiX: 96.0, dpiY: 96.0 })?;
+        let brush = rt.CreateSolidColorBrush(&color([1.0; 3], 1.0), None)?;
+        let fit = (size.0 / photo.u / 60.0).min(1.0);
+        Ok(Renderer { factory: factory.clone(), rt, brush, photo, before: None, text: HashMap::new(), clocks: vec![], glow, size, fit })
+    }
+    /// Shows another wallpaper; the old one stays until `done` so it can fade out.
+    pub unsafe fn show(&mut self, photo: &Photo) -> Result<()> {
+        let new = load(&self.rt, photo, self.size)?;
+        self.fit = (self.size.0 / new.u / 60.0).min(1.0);
+        self.before = Some(std::mem::replace(&mut self.photo, new));
+        self.text.clear();
+        self.clocks.clear();
+        Ok(())
+    }
+    pub fn done(&mut self) { self.before = None }
+
+    unsafe fn picture(&self, p: &Loaded, front: bool, alpha: f32) {
+        let (image, top) = if front { (&p.front, p.low_top) } else { (&p.sky, 0.0) };
+        self.rt.DrawBitmap(image, Some(&rect(0.0, top * p.u, 100.0 * p.u, (p.tall - top) * p.u)), alpha, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+    }
+    /// Small text. x is the left edge, centre or right edge for align 0, 0.5 or 1; top is the top of the
+    /// line box. x, top and size are in u.
+    unsafe fn label(&mut self, font: &'static [u8], s: &str, x: f32, top: f32, size: f32, spacing: f32, align: f32, c: [f32; 3], a: f32) -> Result<()> {
+        let px = size * self.photo.u;
+        let face = Face::parse(font, 0).expect("built-in font");
+        let key = (font.as_ptr() as usize, px.to_bits(), s.to_string());
+        if self.text.len() > 80 { self.text.clear() }
+        if !self.text.contains_key(&key) {
+            let k = px / face.units_per_em() as f32;
+            let (mut pen, mut glyphs) = (0.0, vec![]);
+            for id in s.chars().filter_map(|c| face.glyph_index(c)) {
+                glyphs.push((id, pen, 0.0));
+                pen += face.glyph_hor_advance(id).unwrap_or(0) as f32 * k + spacing * px;
+            }
+            let g = shape(&self.factory, &face, px, &glyphs)?;
+            self.text.insert(key.clone(), (g, pen));
+        }
+        let (g, w) = &self.text[&key];
+        let mut old = Matrix3x2::default();
+        self.rt.GetTransform(&mut old);
+        self.rt.SetTransform(&Matrix3x2 {
+            M31: old.M31 + x * self.photo.u - w * align, M32: old.M32 + top * self.photo.u + baseline(&face, px), ..old
+        });
+        self.brush.SetColor(&color(c, a));
+        self.rt.FillGeometry(g, &self.brush, None);
+        self.rt.SetTransform(&old);
+        Ok(())
+    }
+
+    /// Finds or builds the shapes for a time; keeps the last two for the change animation.
+    unsafe fn cells(&mut self, time: &str, cfg: &Config) -> Result<usize> {
+        let key = format!("{time} {} {} {} {}", cfg.font, cfg.clock_size_percent, cfg.clock_height, cfg.clock_color);
+        if let Some(i) = self.clocks.iter().position(|c| c.key == key) { return Ok(i) }
+        let (u, c, l) = (self.photo.u, &CLOCKS[cfg.font], self.photo.scene.layout(cfg, self.fit));
+        let face = Face::parse(c.data, 0).expect("built-in font");
+        let (em, top) = (l.em * u, l.top * u);
+        let k = em / face.units_per_em() as f32;
+        let wide = |ch: char| if ch == ':' { c.colon * em } else { c.digit * em };
+        let mut x = l.middle * u - time.chars().map(wide).sum::<f32>() / 2.0;
+        let mut cells = vec![];
+        for ch in time.chars() {
+            // Fixed-width cells, so the clock doesn't jump sideways when a digit changes.
+            if let Some(id) = face.glyph_index(ch) {
+                let w = face.glyph_hor_advance(id).unwrap_or(0) as f32 * k;
+                let up = if ch == ':' { c.colon_up * em } else { 0.0 };
+                let at = (id, x + (wide(ch) - w) / 2.0, top + baseline(&face, em) - up);
+                cells.push(Cell { ch, x, shape: shape(&self.factory, &face, em, &[at])? });
+            }
+            x += wide(ch);
+        }
+        let (head, foot) = self.photo.scene.colors(cfg);
+        let stops = self.rt.CreateGradientStopCollection(&[
+            D2D1_GRADIENT_STOP { position: 0.25, color: color(head, 1.0) },
+            D2D1_GRADIENT_STOP { position: 0.88, color: color(foot, 1.0) },
+        ], D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+        let brush = self.rt.CreateLinearGradientBrush(
+            &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: pt(0.0, top), endPoint: pt(0.0, top + em) }, None, &stops)?;
+        if self.clocks.len() > 1 { self.clocks.remove(0); }
+        self.clocks.push(Clock { key, em, cells, brush });
+        Ok(self.clocks.len() - 1)
+    }
+    /// One digit, shifted down by `drop` em.
+    unsafe fn digit(&self, c: &Clock, cell: &Cell, drop: f32, alpha: f32) {
+        if alpha <= 0.002 { return }
+        self.base(drop * c.em);
+        c.brush.SetOpacity(alpha);
+        self.rt.FillGeometry(&cell.shape, &c.brush, None);
+    }
+    unsafe fn clock(&mut self, f: &Frame) -> Result<()> {
+        if let Some((time, _, _)) = f.old { self.cells(time, f.cfg)?; }
+        let now = self.cells(f.time, f.cfg)?;
+        let opacity = self.photo.scene.opacity(f.cfg);
+        let was = match f.old { Some((time, _, p)) => Some((self.cells(time, f.cfg)?, p)), None => None };
+        let new = &self.clocks[now];
+        let same = |a: &Cell, b: &Cell| a.ch == b.ch && (a.x - b.x).abs() < 0.5;
+        for (i, cell) in new.cells.iter().enumerate() {
+            // The clock comes up from behind the mountains, and goes down there again.
+            let here = f.presence(i as f32);
+            let mut drop = (1.0 - here) * 0.42;
+            let mut alpha = opacity * here;
+            if let Some((w, p)) = was {
+                if !self.clocks[w].cells.iter().any(|o| same(o, cell)) {
+                    let p = ease((p - 0.25) / 0.75);
+                    drop += (1.0 - p) * 0.1;
+                    alpha *= p;
+                }
+            }
+            self.digit(new, cell, drop, alpha);
+        }
+        if let Some((w, p)) = was {
+            let (old, p) = (&self.clocks[w], ease(p / 0.75));
+            for (i, cell) in old.cells.iter().enumerate().filter(|(_, o)| !new.cells.iter().any(|n| same(n, o))) {
+                self.digit(old, cell, -0.07 * p, opacity * f.presence(i as f32) * (1.0 - p));
+            }
+        }
+        self.base(0.0);
+        Ok(())
+    }
+
+    /// The equalizer: a soft light that rises behind the skyline, bass on the left, treble on the right.
+    unsafe fn glow(&self, f: &Frame) -> Result<()> {
+        let strength = f.cfg.equalizer_strength_percent / 100.0;
+        if !f.cfg.equalizer || strength <= 0.0 || f.levels.iter().all(|v| *v < 0.004) { return Ok(()) }
+        let (w, h) = GLOW;
+        let level: Vec<f32> = (0..w).map(|x| {
+            let b = ((x as f32 + 0.5) / w as f32 * BANDS as f32 - 0.5).clamp(0.0, BANDS as f32 - 1.0);
+            let (i, t) = (b as usize, b.fract());
+            f.levels[i] + (f.levels[(i + 1).min(BANDS - 1)] - f.levels[i]) * t
+        }).collect();
+        let level = soften(&level, 3);
+        let here = f.presence(0.0);
+        let (near, far) = (hex(self.photo.scene.glow.0), hex(self.photo.scene.glow.1));
+        let mut px = vec![0u8; w * h * 4];
+        for x in 0..w {
+            let v = level[x];
+            let (reach, light) = (1.2 + 7.5 * v, v * here * (0.16 + 0.5 * strength));
+            for y in 0..h {
+                let up = (self.photo.skyline[x] - (y as f32 + 0.5) / h as f32 * GLOW_H).max(0.0) / reach;
+                let a = light * (-up * up * 0.9 - up * 0.7).exp();
+                // Warm at the horizon, cooler as it thins out, like the light that is already in the photo.
+                let c = mix(near, far, (up * 0.6).min(1.0));
+                let p = (y * w + x) * 4;
+                for (k, i) in [2, 1, 0].into_iter().enumerate() { px[p + k] = (c[i] * a * 255.0 + 0.5) as u8 }
+                px[p + 3] = (a * 255.0 + 0.5) as u8;
+            }
+        }
+        self.glow.CopyFromMemory(None, px.as_ptr().cast(), w as u32 * 4)?;
+        self.rt.DrawBitmap(&self.glow, Some(&rect(0.0, 0.0, 100.0 * self.photo.u, GLOW_H * self.photo.u)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+        Ok(())
+    }
+    /// The drawing origin, optionally moved down.
+    unsafe fn base(&self, down: f32) {
+        self.rt.SetTransform(&Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: self.photo.origin.0, M32: self.photo.origin.1 + down });
+    }
+
+    /// The date, followed by the weather unless that has a place of its own.
+    unsafe fn heading(&mut self, f: &Frame) -> Result<()> {
+        let (s, l) = (self.photo.scene, self.photo.scene.layout(f.cfg, self.fit));
+        let (ink, a) = (hex(s.text), f.presence(3.0) * (0.25 + 0.55 * s.opacity(f.cfg)));
+        let extra = match &f.weather {
+            Some(w) if f.cfg.weather && s.weather.is_none() => format!("     {}°  {}", w.temp.round() as i32, data::describe(w.code, f.cfg.dutch())),
+            _ => String::new(),
+        };
+        let p = f.old.filter(|o| o.1 != f.date).map(|o| (o.1, ease(o.2)));
+        if let Some((old, p)) = p { self.label(MEDIUM, &format!("{old}{extra}"), l.middle, l.date, 1.15, 0.02, 0.5, ink, a * (1.0 - p))? }
+        self.label(MEDIUM, &format!("{}{extra}", f.date), l.middle, l.date, 1.15, 0.02, 0.5, ink, a * p.map_or(1.0, |p| p.1))
+    }
+    /// The weather as a group of its own, for scenes with a calm place for it.
+    unsafe fn weather(&mut self, f: &Frame) -> Result<()> {
+        let (Some(w), Some(mid), true) = (&f.weather, self.photo.scene.weather, f.cfg.weather) else { return Ok(()) };
+        let (bright, soft, a) = (hex(0xEEF4F1), hex(0x93A5A0), 0.85 * f.presence(5.0));
+        let (temp, sky) = (format!("{}°", w.temp.round() as i32), data::describe(w.code, f.cfg.dutch()));
+        let left = width(LIGHT, &temp, 2.5) + 0.8;
+        let x = self.photo.scene.middle - (left + width(MEDIUM, sky, 0.92).max(width(REGULAR, &w.place, 0.82))) / 2.0;
+        self.label(LIGHT, &temp, x, mid - 1.25, 2.5, 0.0, 0.0, bright, a)?;
+        self.label(MEDIUM, sky, x + left, mid - 1.05, 0.92, 0.0, 0.0, bright, a)?;
+        self.label(REGULAR, &w.place, x + left, mid + 0.18, 0.82, 0.0, 0.0, soft, a)
+    }
+
+    unsafe fn fade(&self, f: &Frame) -> Result<()> {
+        if let (Some(old), Some(p)) = (&self.before, f.fading) {
+            self.rt.SetTransform(&Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: old.origin.0, M32: old.origin.1 });
+            self.picture(old, false, 1.0 - ease(p));
+        }
+        Ok(())
+    }
+
+    /// An error means the graphics device was lost; throw the renderer away and make a new one.
+    pub unsafe fn draw(&mut self, f: &Frame) -> Result<()> {
+        self.rt.BeginDraw();
+        let drawn = (|| -> Result<()> {
+            self.base(0.0);
+            if f.sky_only { self.rt.PushAxisAlignedClip(&rect(0.0, 0.0, 100.0 * self.photo.u, GLOW_H * self.photo.u), D2D1_ANTIALIAS_MODE_ALIASED) }
+            self.picture(&self.photo, false, 1.0);
+            if f.bare { return self.fade(f) }
+            self.glow(f)?;
+            self.heading(f)?;
+            self.clock(f)?;
+            self.picture(&self.photo, true, 1.0);
+            if !f.sky_only { self.weather(f)?; }
+            self.fade(f)
+        })();
+        if f.sky_only { self.rt.PopAxisAlignedClip() }
+        let end = self.rt.cast::<ID2D1RenderTarget>()?.EndDraw(None, None);
+        drawn.and(end)
+    }
+}

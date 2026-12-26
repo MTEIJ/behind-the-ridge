@@ -1,0 +1,38 @@
+[package]
+name = "behind-the-ridge"
+version = "1.6.0"
+edition = "2021"
+description = "Live Windows wallpaper: a clock behind the mountains"
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+ttf-parser = "0.25"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+slint = { version = "1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-femtovg", "renderer-software", "compat-1-2"] }
+
+[dependencies.windows]
+version = "0.58"
+features = [
+  "Foundation_Numerics",
+  "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm",
+  "Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_Dxgi_Common",
+  "Win32_Media_Audio", "Win32_Media_Audio_Endpoints", "Win32_Networking_WinHttp", "Win32_System_Com", "Win32_System_LibraryLoader",
+  "Win32_System_Power", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading",
+  "Win32_Security", "Win32_UI_Accessibility", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+]
+
+[build-dependencies]
+slint-build = "1.19.1"
+winresource = "0.1"
+
+[features]
+# Reads the monitor layout from monitors.txt ("left top right bottom" per line), to test layouts you don't have.
+fake-monitors = []
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
