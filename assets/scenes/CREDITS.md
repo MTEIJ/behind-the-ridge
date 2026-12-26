@@ -1,6 +1,7 @@
 # Photos
 
 Resized to at most 3840 pixels wide. The masks (`.png`) are derived from the photos and have the same licence.
+Photos that aren't listed belong to the program and have its licence.
 
 | File | Original | By | Licence | Source |
 |---|---|---|---|---|

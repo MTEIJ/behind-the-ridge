@@ -1,8 +1,4 @@
 fn main() {
-    // The night photo is not in the public repository, because its licence is unknown. With the file in place
-    // (and night.png, night_small.jpg next to it) it is built in as the first wallpaper.
-    println!("cargo:rustc-check-cfg=cfg(night)");
-    if std::path::Path::new("assets/scenes/night.jpg").exists() { println!("cargo:rustc-cfg=night"); }
     println!("cargo:rerun-if-changed=assets");
     slint_build::compile_with_config("ui/settings.slint", slint_build::CompilerConfiguration::new().with_style("fluent-dark".into())).expect("settings window");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
