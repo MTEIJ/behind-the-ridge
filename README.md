@@ -20,7 +20,7 @@ run it once more.
 
 Click the tray icon for the settings window (right-click for Quit). Opening the `.exe` again also opens it.
 Changes are saved and shown right away. It speaks 48 languages and follows the language of Windows; corrections to
-`ui/languages.txt` are welcome. It also looks for updates, and can install them by itself if you switch that on. When the `.exe` is replaced by a new build, the running program starts it.
+`ui/languages.txt` are welcome. It can change the wallpaper every hour, every day or after a time of your choice. It also looks for updates, and can install them by itself if you switch that on. When the `.exe` is replaced by a new build, the running program starts it.
 
 Everything it keeps is in `%APPDATA%\BehindTheRidge`: `settings.json`, `settings.backup.json` (used when the first is
 damaged), `weather.json` (last known weather) and `log.txt`.

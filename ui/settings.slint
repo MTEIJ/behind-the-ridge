@@ -1,4 +1,4 @@
-import { Slider, Switch, LineEdit, Button, ScrollView, Palette } from "std-widgets.slint";
+import { Slider, Switch, LineEdit, Button, ScrollView, SpinBox, Palette } from "std-widgets.slint";
 import "../assets/fonts/outfit-400.ttf";
 import "../assets/fonts/outfit-500.ttf";
 import "../assets/fonts/clock-big-shoulders.ttf";
@@ -10,7 +10,7 @@ import "../assets/fonts/clock-limelight.ttf";
 /// One character of the preview clock; x and y are the middle of its box in u (1% of the photo's width).
 export struct Cell { ch: string, x: float, y: float }
 export struct Wall { name: string, note: string, picture: image }
-export struct Texts { clock: string, size: string, opacity: string, height: string, colour: string, auto: string, h24: string, glow: string, strength: string, weather: string, city: string, search: string, language: string, show-on: string, all-monitors: string, main-monitor: string, autostart: string, reset: string, folder: string, quit: string, version: string, check: string, current: string, downloading: string, auto-update: string, made-by: string }
+export struct Texts { clock: string, size: string, opacity: string, height: string, colour: string, auto: string, h24: string, glow: string, strength: string, weather: string, city: string, search: string, language: string, show-on: string, all-monitors: string, main-monitor: string, autostart: string, reset: string, folder: string, quit: string, version: string, check: string, current: string, downloading: string, auto-update: string, made-by: string, rotate: string, off: string, hourly: string, daily: string, custom: string }
 export struct Tongue { name: string, index: int }
 export struct Found { name: string, region: string }
 
@@ -167,6 +167,9 @@ export component SettingsWindow inherits Window {
     // Settings
     in property <[Wall]> walls;
     in-out property <int> wall;
+    /// 0 off, 1 hourly, 2 daily, 3 every so many minutes
+    in-out property <int> rotate;
+    in-out property <int> rotate-minutes: 30;
     in-out property <int> font;
     in-out property <float> clock-size: 100;
     in-out property <float> opacity-percent: 40;
@@ -221,7 +224,7 @@ export component SettingsWindow inherits Window {
             preview := Rectangle {
                 property <length> u: max(self.width / 100, self.height / 56.25);
                 vertical-stretch: 1;
-                min-height: 240px;
+                min-height: 220px;
                 border-radius: 10px;
                 clip: true;
                 background: black;
@@ -281,6 +284,28 @@ export component SettingsWindow inherits Window {
             }
 
             Card {
+                Row {
+                    label: root.t.rotate;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        if root.rotate == 3: SpinBox {
+                            width: 96px;
+                            minimum: 1;
+                            maximum: 10080;
+                            value <=> root.rotate-minutes;
+                            edited => { root.edited(); }
+                        }
+                        if root.rotate == 3: Label { text: "min"; color: Look.soft; }
+                        VerticalLayout {
+                            alignment: center;
+                            Choice {
+                                options: [root.t.off, root.t.hourly, root.t.daily, root.t.custom];
+                                current: root.rotate;
+                                chosen(i) => { root.rotate = i; root.edited(); }
+                            }
+                        }
+                    }
+                }
                 Row {
                     label: root.t.language;
                     language-field := LineEdit {

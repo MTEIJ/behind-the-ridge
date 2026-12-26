@@ -111,7 +111,7 @@ fn show() -> Result<(), slint::PlatformError> {
             let c = state.borrow().cfg.clone();
             // The look goes back; the wallpaper, city, language and monitor choice are not a matter of taste.
             state.borrow_mut().cfg = Config {
-                scene: c.scene, weather_city: c.weather_city, weather_position: c.weather_position, language: c.language, main_monitor_only: c.main_monitor_only, install_updates: c.install_updates,
+                scene: c.scene, change_every_minutes: c.change_every_minutes, weather_city: c.weather_city, weather_position: c.weather_position, language: c.language, main_monitor_only: c.main_monitor_only, install_updates: c.install_updates,
                 ..Default::default()
             };
             fill(&ui, &state.borrow().cfg);
@@ -187,8 +187,23 @@ fn show() -> Result<(), slint::PlatformError> {
     let minute = Timer::default();
     minute.start(TimerMode::Repeated, Duration::from_secs(1), {
         let (weak, state) = (ui.as_weak(), state.clone());
-        move || { if let Some(ui) = weak.upgrade() { refresh(&ui, &state) } }
+        let saver = saver.clone();
+        let mut stamp = config::modified();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            // The wallpaper may have moved on to the next photo.
+            if config::modified() != stamp && !saver.running() {
+                stamp = config::modified();
+                if let Some(c) = config::reload().filter(|c| c.scene != state.borrow().cfg.scene) {
+                    ui.set_wall(scenes::index(&c.scene) as i32);
+                    state.borrow_mut().cfg.scene = c.scene;
+                }
+            }
+            refresh(&ui, &state)
+        }
     });
+    // Starting up takes more memory than the window needs afterwards.
+    slint::Timer::single_shot(Duration::from_secs(4), || { config::free_memory(); });
     ui.run()?;
     if saver.running() { store(&state.borrow().cfg) }
     Ok(())
@@ -242,6 +257,11 @@ fn texts(l: &Lang) -> Texts {
         downloading: t("downloading"),
         auto_update: t("auto_update"),
         made_by: t("made_by"),
+        rotate: t("rotate"),
+        off: t("off"),
+        hourly: t("hourly"),
+        daily: t("daily"),
+        custom: t("custom"),
     }
 }
 /// Asks GitHub for a newer version, in the background.
@@ -282,6 +302,8 @@ fn fill(ui: &SettingsWindow, c: &Config) {
         Wall { name: s.name.into(), note: format!("{w} × {h}{credit}").into(), picture: small(s) }
     }).collect()));
     ui.set_wall(scenes::index(&c.scene) as i32);
+    ui.set_rotate(match c.change_every_minutes { 0 => 0, 60 => 1, 1440 => 2, _ => 3 });
+    if ui.get_rotate() == 3 { ui.set_rotate_minutes(c.change_every_minutes as i32) }
     ui.set_font(c.font as i32);
     ui.set_clock_size(c.clock_size_percent);
     ui.set_opacity_percent(c.clock_opacity_percent);
@@ -301,6 +323,7 @@ fn fill(ui: &SettingsWindow, c: &Config) {
 /// Window to settings. The city only changes when a search result is picked.
 fn read(ui: &SettingsWindow, c: &mut Config) {
     c.scene = scenes::all()[ui.get_wall() as usize].id.into();
+    c.change_every_minutes = match ui.get_rotate() { 1 => 60, 2 => 1440, 3 => ui.get_rotate_minutes().max(1) as u32, _ => 0 };
     c.font = ui.get_font() as usize;
     c.clock_size_percent = ui.get_clock_size().round();
     c.clock_opacity_percent = ui.get_opacity_percent().round();
@@ -328,6 +351,18 @@ fn pixels(i: &image::RgbaImage) -> Pixels {
     for p in i.pixels_mut() { p.0.swap(0, 2) } // the wallpaper keeps them as BGRA
     SharedPixelBuffer::clone_from_slice(&i, i.width(), i.height())
 }
+/// The part of the (small) photo that stands in front of the clock.
+fn front(sky: &Pixels, p: &render::Photo) -> Pixels {
+    let (w, tall) = (sky.width(), 1400 * p.mask.height() / p.mask.width());
+    let mask = image::imageops::resize(&p.mask, w, tall, image::imageops::FilterType::Triangle);
+    let skip = ((sky.height() - tall.min(sky.height())) * w) as usize;
+    let mut out = Pixels::new(w, tall);
+    for ((o, s), m) in out.make_mut_slice().iter_mut().zip(&sky.as_slice()[skip..]).zip(mask.pixels()) {
+        let k = |v: u8| ((v as u32 * m[0] as u32 + 127) / 255) as u8;
+        *o = Rgba8Pixel { r: k(s.r), g: k(s.g), b: k(s.b), a: m[0] };
+    }
+    out
+}
 
 /// Brings the preview up to date with the settings.
 fn refresh(ui: &SettingsWindow, state: &Rc<RefCell<State>>) {
@@ -337,7 +372,8 @@ fn refresh(ui: &SettingsWindow, state: &Rc<RefCell<State>>) {
         let weak = ui.as_weak();
         std::thread::spawn(move || {
             let Ok(p) = render::Photo::decode(wanted) else { return };
-            let (sky, front, tall, low) = (pixels(&p.sky), pixels(&p.front), p.tall(), p.low_top());
+            let sky = pixels(&p.sky);
+            let (front, tall, low) = (front(&sky, &p), p.tall(), p.low_top());
             let _ = weak.upgrade_in_event_loop(move |ui| {
                 let Some(state) = PLACES.with(|p| p.borrow().clone()) else { return };
                 if state.borrow().loading != wanted { return } // another one was picked meanwhile
