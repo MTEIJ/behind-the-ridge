@@ -79,6 +79,31 @@ fn show() -> Result<(), slint::PlatformError> {
             if state.borrow().release.is_none() { look_for_update(&ui, &state) }
         }
     });
+    ui.on_find_language({
+        let (weak, state) = (ui.as_weak(), state.clone());
+        move |text| {
+            let Some(ui) = weak.upgrade() else { return };
+            let system = lang::get(&state.borrow().cfg.language).t("system");
+            // 0 is the language of Windows; it stays at the top of the full list.
+            let mut v: Vec<Tongue> = vec![];
+            if text.trim().is_empty() || lang::contains(system, &text) { v.push(Tongue { name: system.into(), index: 0 }) }
+            v.extend(lang::all().enumerate().filter(|(_, (code, _))| lang::matches(code, &text)).map(|(i, (_, name))| Tongue { name: name.into(), index: i as i32 + 1 }));
+            ui.set_tongues(list(v));
+        }
+    });
+    ui.on_restore({
+        let (weak, state) = (ui.as_weak(), state.clone());
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            state.borrow_mut().query += 1; // an answer that is still on its way is no longer wanted
+            state.borrow_mut().places.clear();
+            ui.set_found(list(vec![]));
+            ui.set_note("".into());
+            let s = state.borrow();
+            ui.set_city(s.cfg.weather_city.as_str().into());
+            ui.set_language_text(lang::all().find(|(code, _)| code.eq_ignore_ascii_case(&s.cfg.language)).map_or(lang::get(&s.cfg.language).t("system"), |f| f.1).into());
+        }
+    });
     ui.on_reset({
         let (weak, state) = (ui.as_weak(), state.clone());
         move || {
@@ -249,8 +274,7 @@ fn fill(ui: &SettingsWindow, c: &Config) {
     let l = lang::get(&c.language);
     ui.set_t(texts(&l));
     ui.set_version(format!("Behind the Ridge {}", env!("CARGO_PKG_VERSION")).into());
-    ui.set_languages(list([l.t("system").into()].into_iter().chain(lang::all().map(|(_, name)| name.into())).collect()));
-    ui.set_language(lang::all().position(|(code, _)| code.eq_ignore_ascii_case(&c.language)).map_or(0, |i| i as i32 + 1));
+    ui.set_language_text(lang::all().find(|(code, _)| code.eq_ignore_ascii_case(&c.language)).map_or(l.t("system"), |f| f.1).into());
     ui.set_install_updates(c.install_updates);
     ui.set_walls(list(scenes::all().iter().map(|s| {
         let (w, h) = s.resolution();

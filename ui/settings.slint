@@ -1,4 +1,4 @@
-import { Slider, Switch, LineEdit, Button, ComboBox, Palette } from "std-widgets.slint";
+import { Slider, Switch, LineEdit, Button, ScrollView, Palette } from "std-widgets.slint";
 import "../assets/fonts/outfit-400.ttf";
 import "../assets/fonts/outfit-500.ttf";
 import "../assets/fonts/clock-big-shoulders.ttf";
@@ -11,6 +11,7 @@ import "../assets/fonts/clock-limelight.ttf";
 export struct Cell { ch: string, x: float, y: float }
 export struct Wall { name: string, note: string, picture: image }
 export struct Texts { clock: string, size: string, opacity: string, height: string, colour: string, auto: string, h24: string, glow: string, strength: string, weather: string, city: string, search: string, language: string, show-on: string, all-monitors: string, main-monitor: string, autostart: string, reset: string, folder: string, quit: string, version: string, check: string, current: string, downloading: string, auto-update: string, made-by: string }
+export struct Tongue { name: string, index: int }
 export struct Found { name: string, region: string }
 
 global Look {
@@ -142,8 +143,9 @@ export component SettingsWindow inherits Window {
 
     in property <Texts> t;
     in property <string> version;
-    in property <[string]> languages;
-    in-out property <int> language;
+    in property <[Tongue]> tongues;
+    in-out property <string> language-text;
+    property <bool> choosing;
     in property <string> update-note;
     in property <string> update-button;
     in property <bool> updating;
@@ -186,6 +188,14 @@ export component SettingsWindow inherits Window {
     callback place(int);
     callback set-autostart(bool);
     callback set-language(int);
+    callback find-language(string);
+    /// Closes the lists and puts back the text of a field that was left without choosing.
+    callback restore();
+    function leave() {
+        root.choosing = false;
+        root.restore();
+        nowhere.focus();
+    }
     callback reset();
     callback open-folder();
     callback quit();
@@ -195,6 +205,10 @@ export component SettingsWindow inherits Window {
     property <[string]> faces: ["Ridge Shoulders", "Ridge Unbounded", "Ridge Anton", "Ridge Thin", "Ridge Limelight"];
     property <[string]> face-names: ["Big Shoulders", "Unbounded", "Anton", "Outfit", "Limelight"];
     property <[length]> face-sizes: [30px, 19px, 25px, 27px, 23px];
+
+    // Lies behind everything: a click next to a field ends typing in it.
+    TouchArea { clicked => { root.leave(); } }
+    nowhere := FocusScope { width: 0px; height: 0px; }
 
     HorizontalLayout {
         padding: 18px;
@@ -269,11 +283,23 @@ export component SettingsWindow inherits Window {
             Card {
                 Row {
                     label: root.t.language;
-                    ComboBox {
-                        width: 240px;
-                        model: root.languages;
-                        current-index <=> root.language;
-                        selected => { root.set-language(self.current-index); }
+                    language-field := LineEdit {
+                        width: 260px;
+                        height: 31px;
+                        text <=> root.language-text;
+                        placeholder-text: root.t.language;
+                        edited(t) => { root.choosing = true; root.find-language(t); }
+                        accepted => {
+                            if (root.tongues.length > 0) { root.set-language(root.tongues[0].index); }
+                            root.leave();
+                        }
+                        changed has-focus => {
+                            if (self.has-focus) {
+                                root.find-language("");
+                                root.choosing = true;
+                                self.select-all();
+                            }
+                        }
                     }
                 }
                 Row {
@@ -345,6 +371,8 @@ export component SettingsWindow inherits Window {
                         text <=> root.city;
                         placeholder-text: root.t.search;
                         edited(t) => { root.search(t); }
+                        accepted => { root.place(0); root.leave(); }
+                        changed has-focus => { if (self.has-focus) { root.choosing = false; self.select-all(); } }
                     }
                 }
             }
@@ -387,6 +415,33 @@ export component SettingsWindow inherits Window {
         }
     }
 
+    // Languages that match what was typed, above the language field.
+    if root.choosing && root.tongues.length > 0: Rectangle {
+        x: language-field.absolute-position.x;
+        y: language-field.absolute-position.y - self.height - 6px;
+        width: language-field.width;
+        height: min(root.tongues.length * 32px + 10px, 330px);
+        background: Look.field;
+        border-radius: 8px;
+        drop-shadow-blur: 18px;
+        drop-shadow-color: #000000a0;
+        ScrollView {
+            x: 5px; y: 5px;
+            width: parent.width - 10px;
+            height: parent.height - 10px;
+            content-height: root.tongues.length * 32px;
+            content-width: self.width;
+            for l[i] in root.tongues: Rectangle {
+                y: i * 32px;
+                height: 32px;
+                width: parent.width;
+                border-radius: 6px;
+                background: on.has-hover ? Look.hover : transparent;
+                Text { x: 10px; text: l.name; color: Look.text; font-size: 14px; vertical-alignment: center; height: 100%; }
+                on := TouchArea { mouse-cursor: pointer; clicked => { root.set-language(l.index); root.leave(); } }
+            }
+        }
+    }
     // Search results, above the city field so they always fit.
     if root.found.length > 0 || root.note != "": Rectangle {
         x: field.absolute-position.x;
@@ -410,7 +465,7 @@ export component SettingsWindow inherits Window {
                     Text { text: f.name; color: Look.text; font-size: 14px; overflow: elide; }
                     Text { text: f.region; color: Look.soft; font-size: 12px; overflow: elide; }
                 }
-                over := TouchArea { mouse-cursor: pointer; clicked => { root.place(i); } }
+                over := TouchArea { mouse-cursor: pointer; clicked => { root.place(i); root.leave(); } }
             }
         }
     }

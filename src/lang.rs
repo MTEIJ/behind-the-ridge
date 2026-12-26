@@ -1,6 +1,7 @@
 //! Interface languages: ui/languages.txt, one line per language. "auto" follows the display language of Windows.
 use std::sync::OnceLock;
 use windows::core::{HSTRING, PCWSTR, PWSTR};
+use windows::Win32::Foundation::LPARAM;
 use windows::Win32::Globalization::*;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
@@ -16,6 +17,25 @@ fn rows() -> &'static Vec<Vec<&'static str>> {
 }
 /// (code, own name) of every language.
 pub fn all() -> impl Iterator<Item = (&'static str, &'static str)> { rows()[1..].iter().map(|r| (r[0], r[1])) }
+
+/// Case and accents don't matter: "francais" finds Français.
+pub fn contains(text: &str, part: &str) -> bool {
+    let part = part.trim();
+    if part.is_empty() || text.to_lowercase().contains(&part.to_lowercase()) { return true }
+    let wide = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+    let flags = FIND_FROMSTART | LINGUISTIC_IGNORECASE.0 | LINGUISTIC_IGNOREDIACRITIC.0;
+    unsafe { FindNLSStringEx(PCWSTR::null(), flags, &wide(text), &wide(part), None, None, None, LPARAM(0)) >= 0 }
+}
+/// Finds a language by its own name, its English name, its name in the language of Windows, or its code.
+pub fn matches(code: &str, part: &str) -> bool {
+    let name = |kind| unsafe {
+        let mut b = [0u16; 128];
+        let n = GetLocaleInfoEx(&HSTRING::from(code), kind, Some(&mut b)) as usize;
+        String::from_utf16_lossy(&b[..n.saturating_sub(1)])
+    };
+    code.eq_ignore_ascii_case(part.trim()) || all().any(|(c, own)| c == code && contains(own, part))
+        || contains(&name(LOCALE_SENGLISHLANGUAGENAME), part) || contains(&name(LOCALE_SLOCALIZEDLANGUAGENAME), part)
+}
 
 fn system() -> String {
     unsafe {
@@ -94,6 +114,11 @@ mod tests {
             assert!(r.iter().all(|f| !f.trim().is_empty()), "{}", r[0]);
         }
         for (code, _) in all() { assert_eq!(get(code).t("update").matches("{}").count(), 1, "{code}"); assert!(!get(code).date().is_empty()) }
+    }
+    #[test]
+    fn languages_can_be_searched() {
+        for (code, part) in [("de", "deut"), ("de", "German"), ("nl", "neder"), ("ja", "日本"), ("fr", "Franc"), ("nl", "")] { assert!(matches(code, part), "{code} {part}") }
+        assert!(!matches("de", "zzz") && !matches("nl", "suomi"));
     }
     #[test]
     fn windows_names_find_their_language() {
