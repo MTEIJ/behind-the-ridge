@@ -1,7 +1,6 @@
 //! The wallpapers. Each knows where its clock stands and which colours suit its sky.
 use crate::{config::Config, render::CLOCKS};
 
-#[derive(Clone)]
 pub struct Scene {
     pub id: &'static str,
     pub name: &'static str,
@@ -38,14 +37,9 @@ macro_rules! scene { ($id:literal, $en:literal, $($k:ident: $v:expr),* $(,)?) =>
     Scene { id: $id, name: $en, photo: F.0, mask: F.1, small: F.2, $($k: $v),* }
 }} }
 
-const NIGHT: Scene = Scene {
-    id: "night", name: "Mountain lake at night", photo: &[], mask: &[], small: &[],
-    anchor: 0.5, middle: 50.0, top: 14.6, scale: 1.0, tint: 0xE4EEEA, foot: 0xDEB79F, ink: 1.0, text: 0xDFE9E6,
-    glow: (0xD98A63, 0x6B8C87), power: 1.0, weather: Some(44.2),
-};
 static BUILT_IN: &[Scene] = &[
-    #[cfg(night)]
-    Scene { photo: include_bytes!("../assets/scenes/night.jpg"), mask: include_bytes!("../assets/scenes/night.png"), small: include_bytes!("../assets/scenes/night_small.jpg"), ..NIGHT },
+    scene!("night", "Mountain lake at night", anchor: 0.5, middle: 50.0, top: 14.6, scale: 1.0,
+        tint: 0xE4EEEA, foot: 0xDEB79F, ink: 1.0, text: 0xDFE9E6, glow: (0xD98A63, 0x6B8C87), power: 1.0, weather: Some(44.2)),
     scene!("halfdome", "Half Dome under the stars", anchor: 0.0, middle: 50.0, top: 6.0, scale: 0.92,
         tint: 0xDCE9F2, foot: 0xB9CBDA, ink: 1.0, text: 0xE6EFF5, glow: (0xA9D2FF, 0x6E9CCB), power: 1.2, weather: None),
     scene!("dolomites", "Dolomites in the clouds", anchor: 0.0, middle: 50.0, top: 6.0, scale: 0.92,
@@ -73,26 +67,8 @@ static BUILT_IN: &[Scene] = &[
     scene!("sherburne", "Lake Sherburne", anchor: 0.0, middle: 64.0, top: 4.3, scale: 0.85,
         tint: 0xFFFFFF, foot: 0xFFFFFF, ink: 1.3, text: 0xFFFFFF, glow: (0xFF9466, 0xFFD3B8), power: 1.5, weather: None),
 ];
-/// Where a photo that may not be in the public version is kept, so that an update doesn't lose it.
-fn own(name: &str) -> std::path::PathBuf { crate::config::dir().join("wallpapers").join(name) }
-
-/// Every wallpaper there is on this computer.
-pub fn all() -> &'static [Scene] {
-    static ALL: std::sync::OnceLock<Vec<Scene>> = std::sync::OnceLock::new();
-    ALL.get_or_init(|| {
-        #[allow(unused_mut)]
-        let mut v: Vec<Scene> = BUILT_IN.to_vec();
-        #[cfg(night)]
-        for (name, data) in [("night.jpg", v[0].photo), ("night.png", v[0].mask), ("night_small.jpg", v[0].small)] {
-            if !own(name).exists() { let _ = std::fs::create_dir_all(own("")); let _ = std::fs::write(own(name), data); }
-        }
-        #[cfg(not(night))]
-        if let (Ok(photo), Ok(mask), Ok(small)) = (std::fs::read(own("night.jpg")), std::fs::read(own("night.png")), std::fs::read(own("night_small.jpg"))) {
-            v.insert(0, Scene { photo: photo.leak(), mask: mask.leak(), small: small.leak(), ..NIGHT.clone() });
-        }
-        v
-    })
-}
+/// Every wallpaper there is.
+pub fn all() -> &'static [Scene] { BUILT_IN }
 impl Scene {
     /// Width and height of the photo in pixels.
     pub fn resolution(&self) -> (u32, u32) {

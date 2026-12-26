@@ -61,7 +61,7 @@ Options for development: `--window` or `--window=1080x1920` (ordinary window), `
 The program is free to use, change and share for anything **non-commercial**, under the
 [PolyForm Noncommercial License 1.0.0](LICENSE.md). Selling it or using it to make money is not allowed.
 
-The photos and fonts are not ours and keep their own licences: see [the photo credits](assets/scenes/CREDITS.md), and
+The photos and fonts keep their own licences, and most of them are made by others: see [the photo credits](assets/scenes/CREDITS.md), and
 the font licences in `assets/fonts`.
 
 [![Made with Slint](https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-whitebg.png)](https://slint.dev)
