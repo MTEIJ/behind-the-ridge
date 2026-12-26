@@ -1,7 +1,9 @@
 [package]
 name = "behind-the-ridge"
-version = "1.7.0"
+version = "1.7.1"
 edition = "2021"
+license-file = "LICENSE.md"
+repository = "https://github.com/MTEIJ/behind-the-ridge"
 description = "Live Windows wallpaper: a clock behind the mountains"
 
 [dependencies]
