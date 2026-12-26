@@ -26,15 +26,16 @@ pub struct Config {
     pub weather_position: Option<[f64; 2]>,
     /// Other monitors then show just the photo.
     pub main_monitor_only: bool,
-    /// "en" or "nl"
+    /// A code from ui/languages.txt, or "auto" for the language of Windows.
     pub language: String,
+    pub install_updates: bool,
 }
 impl Default for Config {
     fn default() -> Self {
         Config {
             scene: "night".into(), font: 0, clock_size_percent: 100.0, clock_height: 0.0, clock_color: "auto".into(), clock_opacity_percent: 40.0, hours_24: true,
             equalizer: true, equalizer_strength_percent: 50.0, weather: true, weather_city: "Amsterdam".into(), weather_position: None, main_monitor_only: false,
-            language: "en".into(),
+            language: "auto".into(), install_updates: false,
         }
     }
 }
@@ -48,7 +49,6 @@ impl Config {
         self.clock_opacity_percent = self.clock_opacity_percent.clamp(5.0, 100.0);
         self
     }
-    pub fn dutch(&self) -> bool { self.language.eq_ignore_ascii_case("nl") }
     pub fn color(&self) -> Option<[f32; 3]> {
         u32::from_str_radix(self.clock_color.trim().strip_prefix('#')?, 16).ok().map(crate::scenes::hex)
     }

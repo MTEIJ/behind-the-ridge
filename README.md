@@ -16,8 +16,11 @@ Run the `.exe`. The first run also turns on **Start with Windows** for your acco
 (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`). Keep the file in a permanent place; if you move it,
 run it once more.
 
+![The settings window](docs/settings.png)
+
 Click the tray icon for the settings window (right-click for Quit). Opening the `.exe` again also opens it.
-Changes are saved and shown right away. When the `.exe` is replaced by a new build, the running program starts it.
+Changes are saved and shown right away. It speaks 48 languages and follows the language of Windows; corrections to
+`ui/languages.txt` are welcome. It also looks for updates, and can install them by itself if you switch that on. When the `.exe` is replaced by a new build, the running program starts it.
 
 Everything it keeps is in `%APPDATA%\BehindTheRidge`: `settings.json`, `settings.backup.json` (used when the first is
 damaged), `weather.json` (last known weather) and `log.txt`.
@@ -43,6 +46,8 @@ Options for development: `--window` or `--window=1080x1920` (ordinary window), `
 
 - `main.rs` main loop, tray icon
 - `desktop.rs` placing the window under the icons, detecting covered monitors
+- `lang.rs` interface languages, from `ui/languages.txt`
+- `update.rs` looks for a newer release on GitHub and installs it
 - `scenes.rs` the built-in wallpapers: position and colours of the clock and the glow
 - `render.rs` drawing
 - `audio.rs` system sound to 32 bands; nothing is recorded or stored

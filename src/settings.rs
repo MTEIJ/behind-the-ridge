@@ -1,6 +1,6 @@
 //! The settings window (Slint, see ui/settings.slint). It runs as its own short-lived process (`--settings`), so
 //! the wallpaper itself stays small; every change is saved right away and the wallpaper is told to read it.
-use crate::{config::{self, Config}, data::{self, Place}, render, scenes::{self, SCENES}};
+use crate::{config::{self, Config}, data::{self, Place}, lang::{self, Lang}, render, scenes, update};
 use slint::{Color, ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode, VecModel};
 use std::{cell::RefCell, rc::Rc, time::Duration};
 use windows::core::{w, HSTRING};
@@ -18,6 +18,7 @@ struct State {
     places: Vec<Place>,
     /// Counts searches, so a slow answer to an older one is ignored.
     query: usize,
+    release: Option<update::Release>,
 }
 
 fn tell(message: u32) {
@@ -40,9 +41,9 @@ pub fn run() {
 fn show() -> Result<(), slint::PlatformError> {
     let ui = SettingsWindow::new()?;
     let state = Rc::new(RefCell::new(State {
-        cfg: config::load().unwrap_or_default(), shown: usize::MAX, loading: usize::MAX, look: None, places: vec![], query: 0,
+        cfg: config::load().unwrap_or_default(), shown: usize::MAX, loading: usize::MAX, look: None, places: vec![], query: 0, release: None,
     }));
-    ui.set_version(concat!("Behind the Ridge ", env!("CARGO_PKG_VERSION")).into());
+    PLACES.with(|p| *p.borrow_mut() = Some(state.clone()));
     ui.set_tints(list(TINTS.iter().map(|c| color(scenes::hex(*c), 1.0)).collect()));
     ui.set_autostart(config::autostart());
     fill(&ui, &state.borrow().cfg);
@@ -71,10 +72,11 @@ fn show() -> Result<(), slint::PlatformError> {
         let (weak, state) = (ui.as_weak(), state.clone());
         move |i| {
             let Some(ui) = weak.upgrade() else { return };
-            state.borrow_mut().cfg.language = if i == 1 { "nl" } else { "en" }.into();
+            state.borrow_mut().cfg.language = if i <= 0 { "auto" } else { lang::all().nth(i as usize - 1).map_or("auto", |l| l.0) }.into();
             fill(&ui, &state.borrow().cfg);
             refresh(&ui, &state);
             store(&state.borrow().cfg);
+            if state.borrow().release.is_none() { look_for_update(&ui, &state) }
         }
     });
     ui.on_reset({
@@ -84,7 +86,7 @@ fn show() -> Result<(), slint::PlatformError> {
             let c = state.borrow().cfg.clone();
             // The look goes back; the wallpaper, city, language and monitor choice are not a matter of taste.
             state.borrow_mut().cfg = Config {
-                scene: c.scene, weather_city: c.weather_city, weather_position: c.weather_position, language: c.language, main_monitor_only: c.main_monitor_only,
+                scene: c.scene, weather_city: c.weather_city, weather_position: c.weather_position, language: c.language, main_monitor_only: c.main_monitor_only, install_updates: c.install_updates,
                 ..Default::default()
             };
             fill(&ui, &state.borrow().cfg);
@@ -93,6 +95,31 @@ fn show() -> Result<(), slint::PlatformError> {
         }
     });
     ui.on_open_folder(|| unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(config::dir().as_os_str()), None, None, SW_SHOWNORMAL); });
+    ui.on_open_repo(|| unsafe { ShellExecuteW(None, w!("open"), w!("https://github.com/MTEIJ/behind-the-ridge"), None, None, SW_SHOWNORMAL); });
+    look_for_update(&ui, &state);
+    ui.on_update({
+        let (weak, state) = (ui.as_weak(), state.clone());
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let Some(r) = state.borrow().release.clone() else { return look_for_update(&ui, &state) };
+            let l = lang::get(&state.borrow().cfg.language);
+            ui.set_updating(true);
+            ui.set_update_note(l.t("downloading").into());
+            let weak = weak.clone();
+            std::thread::spawn(move || {
+                // The wallpaper sees the new file and restarts itself; this window makes way for the new version.
+                let done = update::install(&r);
+                if let Err(e) = &done { config::log(&format!("update {}: {e}", r.version)) }
+                let _ = weak.upgrade_in_event_loop(move |ui| {
+                    ui.set_updating(false);
+                    match done {
+                        Ok(()) => { let _ = slint::quit_event_loop(); }
+                        Err(_) => ui.set_update_note(l.t("failed").into()),
+                    }
+                });
+            });
+        }
+    });
     ui.on_quit(|| { tell(WM_CLOSE); let _ = slint::quit_event_loop(); });
 
     // City search: half a second after the last key.
@@ -117,7 +144,6 @@ fn show() -> Result<(), slint::PlatformError> {
             });
         }
     });
-    PLACES.with(|p| *p.borrow_mut() = Some(state.clone()));
     ui.on_place({
         let (weak, state, changed) = (ui.as_weak(), state.clone(), changed.clone());
         move |i| {
@@ -150,10 +176,10 @@ impl SettingsWindow {
     fn invoke_answered(&self, query: usize, answer: Option<Vec<Place>>) {
         let Some(state) = PLACES.with(|p| p.borrow().clone()) else { return };
         if state.borrow().query != query { return }
-        let nl = state.borrow().cfg.dutch();
+        let l = lang::get(&state.borrow().cfg.language);
         self.set_note(match &answer {
-            None => if nl { "Geen verbinding met de weerdienst." } else { "No connection to the weather service." },
-            Some(p) if p.is_empty() => if nl { "Geen plaats gevonden." } else { "No such place found." },
+            None => l.t("offline"),
+            Some(p) if p.is_empty() => l.t("not_found"),
             _ => "",
         }.into());
         let places = answer.unwrap_or_default();
@@ -162,10 +188,75 @@ impl SettingsWindow {
     }
 }
 
+fn texts(l: &Lang) -> Texts {
+    let t = |k| slint::SharedString::from(l.t(k));
+    Texts {
+        clock: t("clock"),
+        size: t("size"),
+        opacity: t("opacity"),
+        height: t("height"),
+        colour: t("colour"),
+        auto: t("auto"),
+        h24: t("h24"),
+        glow: t("glow"),
+        strength: t("strength"),
+        weather: t("weather"),
+        city: t("city"),
+        search: t("search"),
+        language: t("language"),
+        show_on: t("show_on"),
+        all_monitors: t("all_monitors"),
+        main_monitor: t("main_monitor"),
+        autostart: t("autostart"),
+        reset: t("reset"),
+        folder: t("folder"),
+        quit: t("quit"),
+        version: t("version"),
+        check: t("check"),
+        current: t("current"),
+        downloading: t("downloading"),
+        auto_update: t("auto_update"),
+        made_by: t("made_by"),
+    }
+}
+/// Asks GitHub for a newer version, in the background.
+fn look_for_update(ui: &SettingsWindow, state: &Rc<RefCell<State>>) {
+    let l = lang::get(&state.borrow().cfg.language);
+    ui.set_update_button(l.t("check").into());
+    ui.set_updating(true);
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let found = update::check();
+        if let Err(e) = &found { config::log(&format!("looking for updates: {e}")) }
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            let Some(state) = PLACES.with(|p| p.borrow().clone()) else { return };
+            ui.set_updating(false);
+            match found {
+                Ok(Some(r)) => {
+                    ui.set_update_note("".into());
+                    ui.set_update_button(l.t("update").replace("{}", &r.version).into());
+                    state.borrow_mut().release = Some(r);
+                }
+                Ok(None) => ui.set_update_note(l.t("current").into()),
+                Err(_) => ui.set_update_note("".into()),
+            }
+        });
+    });
+}
+
 /// Settings to window.
 fn fill(ui: &SettingsWindow, c: &Config) {
-    ui.set_nl(c.dutch());
-    ui.set_walls(list(SCENES.iter().map(|s| Wall { name: if c.dutch() { s.name.1 } else { s.name.0 }.into(), picture: small(s) }).collect()));
+    let l = lang::get(&c.language);
+    ui.set_t(texts(&l));
+    ui.set_version(format!("Behind the Ridge {}", env!("CARGO_PKG_VERSION")).into());
+    ui.set_languages(list([l.t("system").into()].into_iter().chain(lang::all().map(|(_, name)| name.into())).collect()));
+    ui.set_language(lang::all().position(|(code, _)| code.eq_ignore_ascii_case(&c.language)).map_or(0, |i| i as i32 + 1));
+    ui.set_install_updates(c.install_updates);
+    ui.set_walls(list(scenes::all().iter().map(|s| {
+        let (w, h) = s.resolution();
+        let credit = s.credit().map(|c| format!("  ·  {c}")).unwrap_or_default();
+        Wall { name: s.name.into(), note: format!("{w} × {h}{credit}").into(), picture: small(s) }
+    }).collect()));
     ui.set_wall(scenes::index(&c.scene) as i32);
     ui.set_font(c.font as i32);
     ui.set_clock_size(c.clock_size_percent);
@@ -185,7 +276,7 @@ fn fill(ui: &SettingsWindow, c: &Config) {
 }
 /// Window to settings. The city only changes when a search result is picked.
 fn read(ui: &SettingsWindow, c: &mut Config) {
-    c.scene = SCENES[ui.get_wall() as usize].id.into();
+    c.scene = scenes::all()[ui.get_wall() as usize].id.into();
     c.font = ui.get_font() as usize;
     c.clock_size_percent = ui.get_clock_size().round();
     c.clock_opacity_percent = ui.get_opacity_percent().round();
@@ -200,6 +291,7 @@ fn read(ui: &SettingsWindow, c: &mut Config) {
     c.equalizer_strength_percent = ui.get_strength().round();
     c.weather = ui.get_weather();
     c.main_monitor_only = ui.get_main_only();
+    c.install_updates = ui.get_install_updates();
 }
 
 fn small(s: &scenes::Scene) -> Image {
@@ -236,12 +328,12 @@ fn refresh(ui: &SettingsWindow, state: &Rc<RefCell<State>>) {
     }
     let s = state.borrow();
     let (Some((tall, low)), c) = (s.look, &s.cfg) else { return };
-    let scene = &SCENES[s.shown];
+    let scene = &scenes::all()[s.shown];
     ui.set_tall(tall);
     ui.set_low(low);
     ui.set_shift((tall - 56.25) * scene.anchor);
     let (font, l) = (&render::CLOCKS[c.font], scene.layout(c, 1.0));
-    let (time, date) = crate::clock(c);
+    let (time, date) = crate::clock(c, &lang::get(&c.language));
     let wide = |ch: char| if ch == ':' { font.colon * l.em } else { font.digit * l.em };
     let mut x = l.middle - time.chars().map(wide).sum::<f32>() / 2.0;
     ui.set_cells(list(time.chars().map(|ch| {

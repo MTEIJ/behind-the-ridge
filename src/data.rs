@@ -113,14 +113,3 @@ pub fn run_weather() {
     }
 }
 fn show(w: Option<Weather>) { *WEATHER.lock().unwrap() = w; CHANGED.store(true, Relaxed); crate::wake() }
-
-pub fn describe(code: i64, nl: bool) -> &'static str {
-    let (en, du) = match code {
-        0 => ("Clear", "Helder"), 1 => ("Mostly clear", "Vrijwel helder"), 2 => ("Partly cloudy", "Half bewolkt"),
-        3..=44 => ("Overcast", "Bewolkt"), 45..=50 => ("Fog", "Mist"), 51..=55 => ("Drizzle", "Motregen"),
-        56..=60 => ("Freezing drizzle", "IJzelende motregen"), 61..=65 => ("Rain", "Regen"), 66..=70 => ("Freezing rain", "IJzel"),
-        71..=76 => ("Snow", "Sneeuw"), 77..=79 => ("Snow grains", "Motsneeuw"), 80..=84 => ("Showers", "Buien"),
-        85..=94 => ("Snow showers", "Sneeuwbuien"), _ => ("Thunderstorm", "Onweer"),
-    };
-    if nl { du } else { en }
-}

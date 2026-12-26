@@ -10,16 +10,18 @@ mod audio;
 mod config;
 mod data;
 mod desktop;
+mod lang;
 mod render;
 mod scenes;
 mod settings;
+mod update;
 
 use audio::BANDS;
 use config::Config;
 use render::{Frame, Photo, Renderer};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering::Relaxed};
 use std::time::{Duration, Instant, SystemTime};
-use windows::core::{w, PCWSTR};
+use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::{Direct2D::*, Gdi::*};
 use windows::Win32::System::{LibraryLoader::GetModuleHandleW, Power::*, RemoteDesktop::*, SystemInformation::GetLocalTime, SystemServices::GUID_CONSOLE_DISPLAY_STATE};
@@ -36,6 +38,7 @@ static MENU: AtomicBool = AtomicBool::new(false);
 static LOOK: AtomicBool = AtomicBool::new(false);
 static LOCKED: AtomicBool = AtomicBool::new(false);
 static SCREEN_OFF: AtomicBool = AtomicBool::new(false);
+static INSTALL_UPDATES: AtomicBool = AtomicBool::new(false);
 static HOST: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR: AtomicU32 = AtomicU32::new(0);
 
@@ -86,9 +89,10 @@ unsafe fn tray(h: HWND, what: NOTIFY_ICON_MESSAGE) {
 /// The menu of the tray icon. Everything else is in the settings window.
 unsafe fn menu(h: HWND, c: &Config) {
     let Ok(m) = CreatePopupMenu() else { return };
-    let (settings, quit) = if c.dutch() { (w!("Instellingen"), w!("Stoppen")) } else { (w!("Settings"), w!("Quit")) };
-    let _ = AppendMenuW(m, MF_STRING, 1, settings);
-    let _ = AppendMenuW(m, MF_STRING, 2, quit);
+    let l = lang::get(&c.language);
+    let (settings, quit) = (HSTRING::from(l.t("settings")), HSTRING::from(l.t("quit")));
+    let _ = AppendMenuW(m, MF_STRING, 1, &settings);
+    let _ = AppendMenuW(m, MF_STRING, 2, &quit);
     let _ = SetMenuDefaultItem(m, 1, 0);
     let mut p = POINT::default();
     let _ = GetCursorPos(&mut p);
@@ -104,15 +108,10 @@ fn open_settings() {
     if let Ok(exe) = std::env::current_exe() { let _ = std::process::Command::new(exe).arg("--settings").spawn(); }
 }
 
-pub fn clock(c: &Config) -> (String, String) {
-    const EN: ([&str; 7], [&str; 12]) = (["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"],
-        ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]);
-    const NL: ([&str; 7], [&str; 12]) = (["Zondag", "Maandag", "Dinsdag", "Woensdag", "Donderdag", "Vrijdag", "Zaterdag"],
-        ["januari", "februari", "maart", "april", "mei", "juni", "juli", "augustus", "september", "oktober", "november", "december"]);
+pub fn clock(c: &Config, l: &lang::Lang) -> (String, String) {
     let t = unsafe { GetLocalTime() };
-    let n = if c.dutch() { NL } else { EN };
     let time = if c.hours_24 { format!("{:02}:{:02}", t.wHour, t.wMinute) } else { format!("{}:{:02}", (t.wHour + 11) % 12 + 1, t.wMinute) };
-    (time, format!("{} {} {}", n.0[t.wDayOfWeek as usize], t.wDay, n.1[t.wMonth as usize - 1]))
+    (time, l.date())
 }
 
 /// `--window` or `--window=1080x1920`
@@ -195,6 +194,24 @@ unsafe fn run() -> windows::core::Result<()> {
     if !demo {
         std::thread::spawn(audio::run);
         std::thread::spawn(data::run_weather);
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(20)); // the copy that this one replaces has closed by now
+            update::tidy();
+            loop {
+                if INSTALL_UPDATES.load(Relaxed) {
+                    match update::check() {
+                        Ok(Some(r)) => match update::install(&r) {
+                            Ok(()) => config::log(&format!("installed version {}", r.version)),
+                            Err(e) => config::log(&format!("update {}: {e}", r.version)),
+                        },
+                        Ok(None) => {}
+                        Err(e) => config::log(&format!("looking for updates: {e}")),
+                    }
+                    std::thread::sleep(Duration::from_secs(24 * 3600));
+                }
+                std::thread::sleep(Duration::from_secs(60));
+            }
+        });
     }
     let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
     let mut screens: Vec<Screen> = vec![];
@@ -213,6 +230,8 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut seen = mine;
     let (mut second, mut try_at) = (Instant::now(), Instant::now());
     let mut shown = (String::new(), String::new());
+    let mut words = (cfg.language.clone(), lang::get(&cfg.language));
+    let (mut minute, mut h24) = (99u16, cfg.hours_24);
     let (mut hidden, mut dirty): (Vec<bool>, bool) = (vec![], true);
     let (mut next, mut was_playing, mut saver) = (Instant::now(), false, false);
 
@@ -231,6 +250,7 @@ unsafe fn run() -> windows::core::Result<()> {
         let asleep = LOCKED.load(Relaxed) || SCREEN_OFF.load(Relaxed) || !hidden.is_empty() && hidden.iter().all(|h| *h);
         let glow = cfg.equalizer && cfg.equalizer_strength_percent > 0.0 && !saver;
         audio::ENABLED.store(glow && !asleep, Relaxed);
+        INSTALL_UPDATES.store(cfg.install_updates, Relaxed);
         data::set_city(cfg.weather.then(|| (cfg.weather_city.clone(), cfg.weather_position)));
 
         if REBUILD.swap(false, Relaxed) || screens.iter().any(|s| !IsWindow(s.hwnd).as_bool()) {
@@ -276,7 +296,10 @@ unsafe fn run() -> windows::core::Result<()> {
             }
             hidden = desktop::covered(&had);
         }
-        let now = clock(&cfg);
+        // The date only has to be worked out when the minute or the language changes.
+        if words.0 != cfg.language { words = (cfg.language.clone(), lang::get(&cfg.language)); minute = 99 }
+        let m = GetLocalTime().wMinute;
+        let now = if m != minute || cfg.hours_24 != h24 { (minute, h24) = (m, cfg.hours_24); clock(&cfg, &words.1) } else { shown.clone() };
         if now != shown {
             let old = std::mem::replace(&mut shown, now);
             if !old.0.is_empty() { change = Some((old.0, old.1, Instant::now())) }
@@ -335,7 +358,7 @@ unsafe fn run() -> windows::core::Result<()> {
             let bare = cfg.main_monitor_only && (s.rect.left, s.rect.top) != (0, 0); // the main monitor is at 0,0
             if s.stale || sky && !bare {
                 let f = Frame {
-                    cfg: &cfg, time: &shown.0, date: &shown.1, levels, entered: entry, leaving: leaving.map(|t| since(t) / LEAVING).or(switch.as_ref().map(|s| since(s.0) / LEAVING)),
+                    cfg: &cfg, lang: &words.1, time: &shown.0, date: &shown.1, levels, entered: entry, leaving: leaving.map(|t| since(t) / LEAVING).or(switch.as_ref().map(|s| since(s.0) / LEAVING)),
                     fading: fading.map(|t| since(t) / FADING),
                     old: change.as_ref().map(|c| (c.0.as_str(), c.1.as_str(), since(c.2) / CHANGE)), sky_only: !s.stale, bare,
                     weather: if demo { Some(data::Weather { temp: 4.0, code: 61, place: "Amsterdam".into() }) } else { data::WEATHER.lock().unwrap().clone() },

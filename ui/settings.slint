@@ -1,4 +1,4 @@
-import { Slider, Switch, LineEdit, Button, Palette } from "std-widgets.slint";
+import { Slider, Switch, LineEdit, Button, ComboBox, Palette } from "std-widgets.slint";
 import "../assets/fonts/outfit-400.ttf";
 import "../assets/fonts/outfit-500.ttf";
 import "../assets/fonts/clock-big-shoulders.ttf";
@@ -9,7 +9,8 @@ import "../assets/fonts/clock-limelight.ttf";
 
 /// One character of the preview clock; x and y are the middle of its box in u (1% of the photo's width).
 export struct Cell { ch: string, x: float, y: float }
-export struct Wall { name: string, picture: image }
+export struct Wall { name: string, note: string, picture: image }
+export struct Texts { clock: string, size: string, opacity: string, height: string, colour: string, auto: string, h24: string, glow: string, strength: string, weather: string, city: string, search: string, language: string, show-on: string, all-monitors: string, main-monitor: string, autostart: string, reset: string, folder: string, quit: string, version: string, check: string, current: string, downloading: string, auto-update: string, made-by: string }
 export struct Found { name: string, region: string }
 
 global Look {
@@ -36,11 +37,11 @@ component Card inherits Rectangle {
     background: Look.card;
     border-radius: 10px;
     vertical-stretch: 0;
-    VerticalLayout { padding: 14px; padding-top: 12px; padding-bottom: 12px; spacing: 6px; @children }
+    VerticalLayout { padding: 14px; padding-top: 9px; padding-bottom: 9px; spacing: 5px; @children }
 }
 component Row inherits HorizontalLayout {
     in property <string> label;
-    height: 34px;
+    height: 31px;
     spacing: 12px;
     Label { text: root.label; horizontal-stretch: 1; overflow: elide; }
     VerticalLayout { alignment: center; horizontal-stretch: 0; @children }
@@ -52,7 +53,7 @@ component SlideRow inherits HorizontalLayout {
     in property <string> unit;
     in-out property <float> value;
     callback changed(float);
-    height: 34px;
+    height: 31px;
     spacing: 12px;
     Label { text: root.label; width: 78px; overflow: elide; }
     VerticalLayout {
@@ -71,6 +72,15 @@ component SwitchRow inherits Row {
     in-out property <bool> on;
     callback toggled(bool);
     Switch { checked <=> root.on; toggled => { root.toggled(self.checked); } }
+}
+component TitleRow inherits HorizontalLayout {
+    in property <string> title;
+    in-out property <bool> on;
+    callback toggled();
+    height: 24px;
+    padding-right: 14px;
+    Heading { text: root.title; vertical-alignment: center; horizontal-stretch: 1; }
+    VerticalLayout { alignment: center; Switch { checked <=> root.on; toggled => { root.toggled(); } } }
 }
 /// Buttons of which one is on.
 component Choice inherits Rectangle {
@@ -122,16 +132,22 @@ component Tile inherits Rectangle {
 export component SettingsWindow inherits Window {
     title: "Behind the Ridge settings";
     icon: @image-url("../assets/icon.png");
-    preferred-width: 1080px;
-    preferred-height: 668px;
-    min-width: 940px;
-    min-height: 640px;
+    preferred-width: 1120px;
+    preferred-height: 720px;
+    min-width: 980px;
+    min-height: 700px;
     background: Look.back;
     default-font-family: "Ridge Text";
     default-font-size: 14px;
 
-    in property <bool> nl;
+    in property <Texts> t;
     in property <string> version;
+    in property <[string]> languages;
+    in-out property <int> language;
+    in property <string> update-note;
+    in property <string> update-button;
+    in property <bool> updating;
+    in-out property <bool> install-updates;
     // Preview
     in property <image> sky;
     in property <image> front;
@@ -173,13 +189,15 @@ export component SettingsWindow inherits Window {
     callback reset();
     callback open-folder();
     callback quit();
+    callback update();
+    callback open-repo();
 
     property <[string]> faces: ["Ridge Shoulders", "Ridge Unbounded", "Ridge Anton", "Ridge Thin", "Ridge Limelight"];
     property <[string]> face-names: ["Big Shoulders", "Unbounded", "Anton", "Outfit", "Limelight"];
     property <[length]> face-sizes: [30px, 19px, 25px, 27px, 23px];
 
     HorizontalLayout {
-        padding: 20px;
+        padding: 18px;
         spacing: 20px;
 
         VerticalLayout {
@@ -189,7 +207,7 @@ export component SettingsWindow inherits Window {
             preview := Rectangle {
                 property <length> u: max(self.width / 100, self.height / 56.25);
                 vertical-stretch: 1;
-                min-height: 300px;
+                min-height: 240px;
                 border-radius: 10px;
                 clip: true;
                 background: black;
@@ -225,36 +243,48 @@ export component SettingsWindow inherits Window {
                 }
             }
 
-            HorizontalLayout {
-                height: 66px;
-                spacing: 8px;
+            walls-box := Rectangle {
+                property <int> columns: 7;
+                property <length> gap: 8px;
+                property <length> tile: (self.width - (self.columns - 1) * self.gap) / self.columns;
+                height: ceil(root.walls.length / self.columns) * (self.tile * 0.56 + self.gap) - self.gap;
                 for w[i] in root.walls: Tile {
+                    x: mod(i, walls-box.columns) * (walls-box.tile + walls-box.gap);
+                    y: floor(i / walls-box.columns) * (self.height + walls-box.gap);
+                    width: walls-box.tile;
+                    height: walls-box.tile * 0.56;
                     on: i == root.wall;
                     name: w.name;
                     picked => { root.wall = i; root.edited(); }
                     Image { source: w.picture; width: 100%; height: 100%; image-fit: cover; }
                 }
             }
-            Label { text: root.walls[root.wall].name; color: Look.soft; height: 16px; }
+            HorizontalLayout {
+                height: 16px;
+                spacing: 12px;
+                Label { text: root.walls[root.wall].name; }
+                Label { text: root.walls[root.wall].note; color: Look.soft; font-size: 13px; horizontal-alignment: right; horizontal-stretch: 1; overflow: elide; }
+            }
 
             Card {
                 Row {
-                    label: root.nl ? "Taal" : "Language";
-                    Choice { options: ["English", "Nederlands"]; current: root.nl ? 1 : 0; chosen(i) => { root.set-language(i); } }
+                    label: root.t.language;
+                    ComboBox {
+                        width: 240px;
+                        model: root.languages;
+                        current-index <=> root.language;
+                        selected => { root.set-language(self.current-index); }
+                    }
                 }
                 Row {
-                    label: root.nl ? "Klok tonen op" : "Show clock on";
+                    label: root.t.show-on;
                     Choice {
-                        options: root.nl ? ["Alle schermen", "Alleen hoofdscherm"] : ["All monitors", "Main monitor only"];
+                        options: [root.t.all-monitors, root.t.main-monitor];
                         current: root.main-only ? 1 : 0;
                         chosen(i) => { root.main-only = i == 1; root.edited(); }
                     }
                 }
-                SwitchRow {
-                    label: root.nl ? "Starten met Windows" : "Start with Windows";
-                    on <=> root.autostart;
-                    toggled(v) => { root.set-autostart(v); }
-                }
+                SwitchRow { label: root.t.autostart; on <=> root.autostart; toggled(v) => { root.set-autostart(v); } }
             }
         }
 
@@ -264,10 +294,10 @@ export component SettingsWindow inherits Window {
             spacing: 8px;
             alignment: start;
 
-            Heading { text: root.nl ? "Klok" : "Clock"; }
+            Heading { text: root.t.clock; }
             Card {
                 HorizontalLayout {
-                    height: 50px;
+                    height: 44px;
                     spacing: 6px;
                     for f[i] in root.faces: Tile {
                         on: i == root.font;
@@ -276,58 +306,84 @@ export component SettingsWindow inherits Window {
                         Text { text: "12"; font-family: f; font-size: root.face-sizes[i]; color: Look.text; horizontal-alignment: center; vertical-alignment: center; }
                     }
                 }
-                SlideRow { label: root.nl ? "Grootte" : "Size"; low: 50; high: 120; unit: "%"; value <=> root.clock-size; changed => { root.edited(); } }
-                SlideRow { label: root.nl ? "Dekking" : "Opacity"; low: 5; high: 100; unit: "%"; value <=> root.opacity-percent; changed => { root.edited(); } }
-                SlideRow { label: root.nl ? "Hoogte" : "Height"; low: -60; high: 60; value <=> root.clock-height; changed => { root.edited(); } }
+                SlideRow { label: root.t.size; low: 50; high: 120; unit: "%"; value <=> root.clock-size; changed => { root.edited(); } }
+                SlideRow { label: root.t.opacity; low: 5; high: 100; unit: "%"; value <=> root.opacity-percent; changed => { root.edited(); } }
+                SlideRow { label: root.t.height; low: -60; high: 60; value <=> root.clock-height; changed => { root.edited(); } }
                 Row {
-                    label: root.nl ? "Kleur" : "Colour";
+                    label: root.t.colour;
                     HorizontalLayout {
                         spacing: 7px;
-                        Choice { options: ["Auto"]; current: root.tint; chosen => { root.tint = 0; root.edited(); } }
+                        Choice { options: [root.t.auto]; current: root.tint; chosen => { root.tint = 0; root.edited(); } }
                         for c[i] in root.tints: VerticalLayout {
                             alignment: center;
                             Tile {
                                 width: 26px; height: 26px; border-radius: 13px;
                                 on: root.tint == i + 1;
-                                name: (root.nl ? "Kleur " : "Colour ") + (i + 1);
+                                name: root.t.colour + " " + (i + 1);
                                 picked => { root.tint = i + 1; root.edited(); }
                                 Rectangle { background: c; border-radius: 13px; }
                             }
                         }
                     }
                 }
-                SwitchRow { label: root.nl ? "24-uursklok" : "24-hour clock"; on <=> root.hours24; toggled => { root.edited(); } }
+                SwitchRow { label: root.t.h24; on <=> root.hours24; toggled => { root.edited(); } }
             }
 
-            Heading { text: root.nl ? "Muziekgloed" : "Music glow"; }
+            TitleRow { title: root.t.glow; on <=> root.glow; toggled => { root.edited(); } }
             Card {
-                SwitchRow { label: root.nl ? "Gloed bij muziek" : "Glow when music plays"; on <=> root.glow; toggled => { root.edited(); } }
-                SlideRow { label: root.nl ? "Sterkte" : "Strength"; low: 5; high: 100; unit: "%"; value <=> root.strength; changed => { root.edited(); } }
+                SlideRow { label: root.t.strength; low: 5; high: 100; unit: "%"; value <=> root.strength; changed => { root.edited(); } }
             }
 
-            Heading { text: root.nl ? "Weer" : "Weather"; }
+            TitleRow { title: root.t.weather; on <=> root.weather; toggled => { root.edited(); } }
             Card {
-                SwitchRow { label: root.nl ? "Weer tonen" : "Show weather"; on <=> root.weather; toggled => { root.edited(); } }
                 HorizontalLayout {
-                    height: 34px;
+                    height: 31px;
                     spacing: 12px;
-                    Label { text: root.nl ? "Plaats" : "City"; width: 78px; }
+                    Label { text: root.t.city; width: 78px; overflow: elide; }
                     field := LineEdit {
                         enabled: root.weather;
                         text <=> root.city;
-                        placeholder-text: root.nl ? "Zoek een plaats" : "Search for a city";
+                        placeholder-text: root.t.search;
                         edited(t) => { root.search(t); }
                     }
                 }
             }
-            HorizontalLayout {
-                padding-top: 6px;
-                spacing: 8px;
-                Button { text: root.nl ? "Standaard" : "Reset"; clicked => { root.reset(); } }
-                Button { text: root.nl ? "Gegevensmap" : "Data folder"; clicked => { root.open-folder(); } }
-                Button { text: root.nl ? "Achtergrond stoppen" : "Quit wallpaper"; clicked => { root.quit(); } }
+
+            Heading { text: root.version; }
+            Card {
+                HorizontalLayout {
+                    height: 31px;
+                    spacing: 12px;
+                    Label { text: root.update-note; color: Look.soft; font-size: 13px; horizontal-stretch: 1; wrap: word-wrap; overflow: elide; }
+                    VerticalLayout {
+                        alignment: center;
+                        Button { text: root.update-button; enabled: !root.updating; primary: root.update-button != root.t.check; clicked => { root.update(); } }
+                    }
+                }
+                SwitchRow { label: root.t.auto-update; on <=> root.install-updates; toggled => { root.edited(); } }
+                HorizontalLayout {
+                    height: 22px;
+                    spacing: 6px;
+                    alignment: start;
+                    Label { text: root.t.made-by; color: Look.soft; }
+                    link := Label {
+                        text: "MTEIJ · GitHub";
+                        color: Look.accent;
+                        accessible-role: button;
+                        accessible-label: "github.com/MTEIJ/behind-the-ridge";
+                        TouchArea { mouse-cursor: pointer; clicked => { root.open-repo(); } }
+                    }
+                }
             }
-            Label { text: root.version; color: Look.soft; font-size: 12px; }
+            HorizontalLayout {
+                padding-top: 4px;
+                spacing: 8px;
+                Button { text: root.t.reset; clicked => { root.reset(); } }
+                Button { text: root.t.folder; clicked => { root.open-folder(); } }
+            }
+            HorizontalLayout {
+                Button { text: root.t.quit; clicked => { root.quit(); } }
+            }
         }
     }
 
