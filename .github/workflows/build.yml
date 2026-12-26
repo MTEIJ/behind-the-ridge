@@ -3,11 +3,13 @@ name: Build
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   pull_request:
 
 permissions:
   contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
 
 jobs:
   build:
@@ -37,23 +39,30 @@ jobs:
           path: behind-the-ridge-${{ matrix.name }}.exe
           if-no-files-found: error
 
+  # A version in Cargo.toml that has no release yet becomes one.
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - id: version
+        run: |
+          tag="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if gh release view "$tag" > /dev/null 2>&1; then echo "new=false" >> "$GITHUB_OUTPUT"; else echo "new=true" >> "$GITHUB_OUTPUT"; fi
+      - if: steps.version.outputs.new == 'true'
+        uses: actions/download-artifact@v4
         with:
           merge-multiple: true
           path: files
-      - name: Check that the tag matches the version
-        run: test "v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" = "$GITHUB_REF_NAME"
-      - name: Publish the release
+      - if: steps.version.outputs.new == 'true'
         env:
-          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
         run: |
           (cd files && sha256sum *.exe > SHA256SUMS.txt)
-          gh release create "$GITHUB_REF_NAME" files/* --title "Behind the Ridge ${GITHUB_REF_NAME#v}" --generate-notes --notes "Download \`behind-the-ridge-x64.exe\` for most PCs, or \`behind-the-ridge-arm64.exe\` for Windows on ARM. The files are not signed, so Windows may show a SmartScreen warning."
+          gh release create "$TAG" files/* --target "$GITHUB_SHA" --title "Behind the Ridge ${TAG#v}" --generate-notes --notes "Download \`behind-the-ridge-x64.exe\` for most PCs, or \`behind-the-ridge-arm64.exe\` for Windows on ARM. The files are not signed, so Windows may show a SmartScreen warning."

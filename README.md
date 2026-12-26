@@ -35,8 +35,7 @@ Animations run at 60 frames a second, the glow at 30.
 
     cargo build --release
 
-To release: raise `version` in `Cargo.toml`, then push a tag such as `v1.5.0`. GitHub Actions builds both files and
-publishes them.
+To release: raise `version` in `Cargo.toml` and push to `main`. GitHub Actions builds both files and publishes them.
 
 Options for development: `--window` or `--window=1080x1920` (ordinary window), `--demo` (sample weather and sound).
 
