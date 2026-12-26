@@ -62,7 +62,7 @@ static BUILT_IN: &[Scene] = &[
         tint: 0xFFF6DC, foot: 0xFFE9B0, ink: 1.35, text: 0x5E3500, glow: (0xFF4F24, 0xFF8433), power: 1.5, weather: None),
     scene!("kangchenjunga", "Kangchenjunga", anchor: 0.15, middle: 47.0, top: 7.5, scale: 1.0,
         tint: 0xFFFFFF, foot: 0xEAF3FB, ink: 1.3, text: 0xFFFFFF, glow: (0xFFCF85, 0xFFF0D6), power: 1.5, weather: None),
-    scene!("dune", "Desert dune", anchor: 0.4, middle: 50.0, top: 17.0, scale: 1.0,
+    scene!("dune", "Desert dune", anchor: 0.4, middle: 36.0, top: 18.5, scale: 1.0,
         tint: 0xFFFFFF, foot: 0xFFFFFF, ink: 1.4, text: 0x3A4A78, glow: (0xFF6E3A, 0xFF9FA0), power: 1.5, weather: None),
     scene!("sherburne", "Lake Sherburne", anchor: 0.0, middle: 64.0, top: 4.3, scale: 0.85,
         tint: 0xFFFFFF, foot: 0xFFFFFF, ink: 1.3, text: 0xFFFFFF, glow: (0xFF9466, 0xFFD3B8), power: 1.5, weather: None),
@@ -83,6 +83,10 @@ impl Scene {
     }
 }
 pub fn index(id: &str) -> usize { all().iter().position(|s| s.id == id).unwrap_or(0) }
+/// The period that a moment (in minutes, local time) falls in; another period means another wallpaper. Whole
+/// hours and days start on the hour and at midnight.
+pub fn period(minutes: u64, every: u32) -> u64 { minutes / every.max(1) as u64 }
+pub fn next(id: &str) -> &'static str { all()[(index(id) + 1) % all().len()].id }
 pub fn hex(v: u32) -> [f32; 3] { [16, 8, 0].map(|s| ((v >> s) & 255) as f32 / 255.0) }
 
 /// Where the clock goes, in u.
@@ -105,4 +109,19 @@ impl Scene {
         }
     }
     pub fn opacity(&self, cfg: &Config) -> f32 { (cfg.clock_opacity_percent / 100.0 * self.ink).min(1.0) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn wallpapers_take_turns() {
+        let day = 20_000 * 1440;
+        assert_ne!(period(day - 1, 1440), period(day, 1440), "midnight");
+        assert_eq!(period(day, 1440), period(day + 1439, 1440));
+        assert_ne!(period(day + 59, 60), period(day + 60, 60), "on the hour");
+        let mut id = all()[0].id;
+        for _ in 0..all().len() { id = next(id) }
+        assert_eq!(id, all()[0].id);
+    }
 }

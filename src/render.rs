@@ -1,13 +1,13 @@
 //! Draws one monitor with Direct2D. All sizes are in `u`: 1% of the width of the (cover-fitted) photo.
 use crate::{audio::BANDS, config::Config, data, lang::Lang, scenes::{self, hex, Scene}};
-use image::{imageops, RgbaImage};
+use image::{imageops, GrayImage, RgbaImage};
 use std::collections::HashMap;
 use ttf_parser::{Face, GlyphId, OutlineBuilder};
 use windows::core::{w, Interface, Result, HSTRING};
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::DirectWrite::*;
-use windows::Win32::Graphics::{Direct2D::{Common::*, *}, Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM};
+use windows::Win32::Graphics::{Direct2D::{Common::*, *}, Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM}};
 
 
 pub struct ClockFont { pub data: &'static [u8], pub size: f32, pub digit: f32, pub colon: f32, pub nudge: f32, pub colon_up: f32 }
@@ -25,8 +25,8 @@ static LIGHT: &[u8] = include_bytes!("../assets/fonts/outfit-300.ttf");
 pub static REGULAR: &[u8] = include_bytes!("../assets/fonts/outfit-400.ttf");
 pub static MEDIUM: &[u8] = include_bytes!("../assets/fonts/outfit-500.ttf");
 
-/// The sky, and everything in front of the clock, at full size; decoded once per (re)build of the windows.
-pub struct Photo { pub scene: usize, pub sky: RgbaImage, pub front: RgbaImage, /** The front starts at this row. */ pub low: u32 }
+/// The whole picture, and which part of it stands in front of the clock; decoded once per (re)build of the windows.
+pub struct Photo { pub scene: usize, pub sky: RgbaImage, /** 255 where the photo is in front. */ pub mask: GrayImage, /** The mask starts at this row. */ pub low: u32 }
 impl Photo {
     /// Height in u.
     pub fn tall(&self) -> f32 { 100.0 * self.sky.height() as f32 / self.sky.width() as f32 }
@@ -35,16 +35,12 @@ impl Photo {
         let s = &scenes::all()[scene];
         let mut sky = image::load_from_memory(s.photo)?.into_rgba8();
         for p in sky.pixels_mut() { p.0.swap(0, 2) } // Direct2D wants BGRA
-        // The front is the same photo seen through a mask. Without a clock in between, the two add up to exactly
+        // The front is the same photo seen through the mask. Without a clock in between, the two add up to exactly
         // the original picture, so no edge can show around the trees.
         let mask = image::load_from_memory(s.mask)?.into_luma8();
         let low = mask.rows().position(|mut r| r.any(|p| p[0] > 0)).unwrap_or(0) as u32;
-        let front = RgbaImage::from_fn(sky.width(), sky.height() - low, |x, y| {
-            let (p, a) = (sky.get_pixel(x, y + low), mask.get_pixel(x, y + low)[0] as u32);
-            let m = |v: u8| ((v as u32 * a + 127) / 255) as u8;
-            image::Rgba([m(p[0]), m(p[1]), m(p[2]), a as u8])
-        });
-        Ok(Photo { scene, sky, front, low })
+        let mask = imageops::crop_imm(&mask, 0, low, mask.width(), mask.height() - low).to_image();
+        Ok(Photo { scene, sky, mask, low })
     }
 }
 
@@ -94,7 +90,7 @@ pub struct Renderer {
     fit: f32,
 }
 /// A photo on the graphics card, fitted to this screen.
-struct Loaded { scene: &'static Scene, sky: ID2D1Bitmap, front: ID2D1Bitmap, skyline: Vec<f32>, u: f32, tall: f32, low_top: f32, origin: (f32, f32) }
+struct Loaded { scene: &'static Scene, sky: ID2D1Bitmap, /** Paints the photo through the mask. */ front: ID2D1BitmapBrush, mask: ID2D1BitmapBrush, area: ID2D1RectangleGeometry, skyline: Vec<f32>, u: f32, tall: f32, origin: (f32, f32) }
 
 fn color(c: [f32; 3], a: f32) -> D2D1_COLOR_F { D2D1_COLOR_F { r: c[0], g: c[1], b: c[2], a } }
 fn mix(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] { std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t) }
@@ -136,10 +132,10 @@ fn baseline(face: &Face, size: f32) -> f32 {
 /// Height of the mountains and trees in every glow column, in u from the top, read from the pictures
 /// themselves and softened so that single treetops don't cut into the light.
 fn skyline(photo: &Photo) -> Vec<f32> {
-    let i = &photo.front;
+    let i = &photo.mask;
     let raw: Vec<f32> = (0..GLOW.0).map(|c| {
         let x = ((c as f32 + 0.5) / GLOW.0 as f32 * i.width() as f32) as u32;
-        let y = (0..i.height()).find(|y| i.get_pixel(x, *y)[3] > 128).unwrap_or(i.height());
+        let y = (0..i.height()).find(|y| i.get_pixel(x, *y)[0] > 128).unwrap_or(i.height());
         photo.low_top() + y as f32 / i.width() as f32 * 100.0
     }).collect();
     soften(&raw, 4)
@@ -151,24 +147,41 @@ fn soften(v: &[f32], r: usize) -> Vec<f32> {
     pass(&pass(v))
 }
 
-unsafe fn load(rt: &ID2D1HwndRenderTarget, photo: &Photo, (w, h): (f32, f32)) -> Result<Loaded> {
+unsafe fn load(factory: &ID2D1Factory, rt: &ID2D1HwndRenderTarget, photo: &Photo, (w, h): (f32, f32)) -> Result<Loaded> {
     let (scene, tall) = (&scenes::all()[photo.scene], photo.tall());
     // Cover the screen, like the "Fill" setting of a normal wallpaper.
     let u = w.max(h * 100.0 / tall) / 100.0;
-    let bitmap = |img: &RgbaImage| -> Result<ID2D1Bitmap> {
-        let k = 100.0 * u / img.width() as f32;
+    let k = 100.0 * u / photo.sky.width() as f32;
+    let fit = |n: u32| (n as f32 * k).round() as u32;
+    let bitmap = |px: &[u8], w: u32, h: u32, bytes: u32, format: DXGI_FORMAT| rt.CreateBitmap(
+        D2D_SIZE_U { width: w, height: h }, Some(px.as_ptr().cast()), w * bytes,
+        &D2D1_BITMAP_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0 });
+    let sky = {
         let small;
-        let i = if k < 0.99 {
-            small = imageops::resize(img, (img.width() as f32 * k).round() as u32, (img.height() as f32 * k).round() as u32, imageops::FilterType::CatmullRom);
-            &small
-        } else { img };
-        rt.CreateBitmap(D2D_SIZE_U { width: i.width(), height: i.height() }, Some(i.as_ptr().cast()), i.width() * 4, &D2D1_BITMAP_PROPERTIES {
-            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0,
-        })
+        let i = if k < 0.99 { small = imageops::resize(&photo.sky, fit(photo.sky.width()), fit(photo.sky.height()), imageops::FilterType::CatmullRom); &small } else { &photo.sky };
+        bitmap(i, i.width(), i.height(), 4, DXGI_FORMAT_B8G8R8A8_UNORM)?
     };
+    let mask = {
+        let small;
+        let i = if k < 0.99 { small = imageops::resize(&photo.mask, fit(photo.mask.width()), fit(photo.mask.height()), imageops::FilterType::CatmullRom); &small } else { &photo.mask };
+        bitmap(i, i.width(), i.height(), 1, DXGI_FORMAT_A8_UNORM)?
+    };
+    // The brushes repeat their edges, so nothing changes where the picture ends.
+    let brush = |b: &ID2D1Bitmap, top: f32, tall: f32| -> Result<ID2D1BitmapBrush> {
+        let size = b.GetSize();
+        rt.CreateBitmapBrush(b, Some(&D2D1_BITMAP_BRUSH_PROPERTIES {
+            extendModeX: D2D1_EXTEND_MODE_CLAMP, extendModeY: D2D1_EXTEND_MODE_CLAMP, interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+        }), Some(&D2D1_BRUSH_PROPERTIES {
+            opacity: 1.0, transform: Matrix3x2 { M11: 100.0 * u / size.width, M12: 0.0, M21: 0.0, M22: tall * u / size.height, M31: 0.0, M32: top * u },
+        }))
+    };
+    let low = photo.low_top();
+    let (front, mask) = (brush(&sky, 0.0, tall)?, brush(&mask, low, tall - low)?);
+    let area = factory.CreateRectangleGeometry(&rect(0.0, low * u, 100.0 * u, (tall - low) * u))?;
     // Very wide screens keep the date in view, and narrow ones the clock.
     let origin = ((w / 2.0 - scene.middle * u).clamp(w - 100.0 * u, 0.0), -((tall * u - h) * scene.anchor).min((scene.top - 4.5) * u).max(0.0));
-    Ok(Loaded { scene, sky: bitmap(&photo.sky)?, front: bitmap(&photo.front)?, skyline: skyline(photo), u, tall, low_top: photo.low_top(), origin })
+    let origin = (origin.0.round(), origin.1.round()); // on whole pixels the photo stays as sharp as it is
+    Ok(Loaded { scene, sky, front, mask, area, skyline: skyline(photo), u, tall, origin })
 }
 
 impl Renderer {
@@ -184,7 +197,7 @@ impl Renderer {
             },
         )?;
         let size = (w as f32, h as f32);
-        let photo = load(&rt, photo, size)?;
+        let photo = load(factory, &rt, photo, size)?;
         let glow = rt.CreateBitmap(D2D_SIZE_U { width: GLOW.0 as u32, height: GLOW.1 as u32 }, None, 0,
             &D2D1_BITMAP_PROPERTIES { pixelFormat: bgra, dpiX: 96.0, dpiY: 96.0 })?;
         let brush = rt.CreateSolidColorBrush(&color([1.0; 3], 1.0), None)?;
@@ -193,7 +206,7 @@ impl Renderer {
     }
     /// Shows another wallpaper; the old one stays until `done` so it can fade out.
     pub unsafe fn show(&mut self, photo: &Photo) -> Result<()> {
-        let new = load(&self.rt, photo, self.size)?;
+        let new = load(&self.factory, &self.rt, photo, self.size)?;
         self.fit = (self.size.0 / new.u / 60.0).min(1.0);
         self.before = Some(std::mem::replace(&mut self.photo, new));
         self.text.clear();
@@ -203,8 +216,11 @@ impl Renderer {
     pub fn done(&mut self) { self.before = None }
 
     unsafe fn picture(&self, p: &Loaded, front: bool, alpha: f32) {
-        let (image, top) = if front { (&p.front, p.low_top) } else { (&p.sky, 0.0) };
-        self.rt.DrawBitmap(image, Some(&rect(0.0, top * p.u, 100.0 * p.u, (p.tall - top) * p.u)), alpha, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+        if front {
+            self.rt.FillGeometry(&p.area, &p.front, &p.mask);
+        } else {
+            self.rt.DrawBitmap(&p.sky, Some(&rect(0.0, 0.0, 100.0 * p.u, p.tall * p.u)), alpha, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+        }
     }
     /// Prepares small text and returns its width in u.
     unsafe fn measure(&mut self, font: &'static [u8], s: &str, size: f32, spacing: f32) -> Result<f32> {
@@ -350,7 +366,9 @@ impl Renderer {
             let light = (v * (0.16 + 0.5 * strength) * self.photo.scene.power).min(0.95) * here;
             for y in 0..h {
                 let up = (self.photo.skyline[x] - (y as f32 + 0.5) / h as f32 * GLOW_H).max(0.0) / reach;
-                let a = light * (-up * up * 0.9 - up * 0.7).exp();
+                // Where the skyline drops below the grid, the light thins out instead of ending in a line.
+                let edge = ease((h - y) as f32 / h as f32 * GLOW_H / 10.0);
+                let a = light * edge * (-up * up * 0.9 - up * 0.7).exp();
                 // Warm at the horizon, cooler as it thins out, like the light that is already in the photo.
                 let c = mix(near, far, (up * 0.6).min(1.0));
                 let p = (y * w + x) * 4;

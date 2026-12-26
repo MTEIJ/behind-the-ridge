@@ -24,7 +24,7 @@ use std::time::{Duration, Instant, SystemTime};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::{Direct2D::*, Gdi::*};
-use windows::Win32::System::{LibraryLoader::GetModuleHandleW, Power::*, RemoteDesktop::*, SystemInformation::GetLocalTime, SystemServices::GUID_CONSOLE_DISPLAY_STATE};
+use windows::Win32::System::{LibraryLoader::GetModuleHandleW, Power::*, RemoteDesktop::*, SystemInformation::GetLocalTime, SystemServices::GUID_CONSOLE_DISPLAY_STATE, Time::SystemTimeToFileTime};
 use windows::Win32::UI::{Accessibility::*, Shell::*, WindowsAndMessaging::*};
 
 const TRAY: u32 = WM_APP + 1;
@@ -106,6 +106,13 @@ unsafe fn menu(h: HWND, c: &Config) {
 }
 fn open_settings() {
     if let Ok(exe) = std::env::current_exe() { let _ = std::process::Command::new(exe).arg("--settings").spawn(); }
+}
+
+/// Local time in minutes since 1601.
+fn local_minutes() -> u64 {
+    let mut f = FILETIME::default();
+    unsafe { let _ = SystemTimeToFileTime(&GetLocalTime(), &mut f); }
+    ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) / 600_000_000
 }
 
 pub fn clock(c: &Config, l: &lang::Lang) -> (String, String) {
@@ -222,6 +229,8 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut scene = 0;
     let mut switch: Option<(Instant, std::sync::mpsc::Receiver<Option<Photo>>)> = None;
     let mut fading: Option<Instant> = None;
+    let mut turn: Option<(u32, u64)> = None;
+    let (mut tidy_at, mut tell_at, mut before) = (None::<Instant>, None::<Instant>, None);
     let mut change: Option<(String, String, Instant)> = None;
     // Updating: when this .exe is replaced by a new version, start that one. It then closes this one.
     let exe = std::env::current_exe().ok();
@@ -246,6 +255,27 @@ unsafe fn run() -> windows::core::Result<()> {
             menu(host, &cfg);
         }
         if RELOADED.swap(false, Relaxed) { if let Some(c) = config::reload() { cfg = c; stamp = config::modified(); dirty = true } }
+        // The next wallpaper, when its time has come. The last period is kept in a file, so that a daily change also
+        // happens when the computer was off at midnight.
+        if cfg.change_every_minutes > 0 && leaving.is_none() {
+            let now = (cfg.change_every_minutes, scenes::period(local_minutes(), cfg.change_every_minutes));
+            if turn != Some(now) {
+                let before = turn.or_else(|| {
+                    let s = std::fs::read_to_string(config::dir().join("rotation.txt")).ok()?;
+                    let (a, b) = s.trim().split_once(' ')?;
+                    Some((a.parse().ok()?, b.parse().ok()?))
+                });
+                // A new setting starts with the wallpaper that is on now.
+                if before.is_some_and(|b| b.0 == now.0 && b.1 != now.1) {
+                    if let Some(c) = config::reload() { cfg = c }
+                    cfg.scene = scenes::next(&cfg.scene).into();
+                    config::save(&cfg);
+                    stamp = config::modified();
+                }
+                let _ = config::write_safely(config::dir().join("rotation.txt"), &format!("{} {}", now.0, now.1));
+                turn = Some(now);
+            }
+        }
         // Nobody can see it: no drawing, and no listening to the sound either.
         let asleep = LOCKED.load(Relaxed) || SCREEN_OFF.load(Relaxed) || !hidden.is_empty() && hidden.iter().all(|h| *h);
         let glow = cfg.equalizer && cfg.equalizer_strength_percent > 0.0 && !saver;
@@ -368,6 +398,19 @@ unsafe fn run() -> windows::core::Result<()> {
             }
         }
         if lost { REBUILD.store(true, Relaxed) }
+        // Loading photos takes far more memory than showing them: give it back once things are quiet.
+        if moving { tidy_at = Some(Instant::now() + Duration::from_secs(5)) }
+        if tidy_at.is_some_and(|t| Instant::now() >= t) {
+            tidy_at = None;
+            if before.is_none() { before = Some(config::memory().1); tell_at = Some(Instant::now() + Duration::from_secs(20)) }
+            config::free_memory();
+        }
+
+        if tell_at.is_some_and(|t| Instant::now() >= t) {
+            tell_at = None;
+            let (held, ram) = config::memory();
+            config::log(&format!("memory: {ram} MB in RAM ({} MB while starting), {held} MB held", before.unwrap_or(0)));
+        }
 
         // 60 frames a second for animations, 30 for the slow light, and otherwise sleep until something happens.
         let step = if asleep { None } else if moving { Some(16_667) } else if playing || was_playing { Some(33_333) } else { None };

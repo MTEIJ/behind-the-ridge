@@ -9,6 +9,8 @@ use windows::Win32::System::Registry::*;
 pub struct Config {
     /// One of the ids in scenes.rs.
     pub scene: String,
+    /// Minutes until the next wallpaper; 0 never, 60 on the hour, 1440 at midnight.
+    pub change_every_minutes: u32,
     /// 0 Big Shoulders, 1 Unbounded, 2 Anton, 3 Outfit thin, 4 Limelight
     pub font: usize,
     pub clock_size_percent: f32,
@@ -33,7 +35,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Config {
-            scene: "night".into(), font: 0, clock_size_percent: 100.0, clock_height: 0.0, clock_color: "auto".into(), clock_opacity_percent: 40.0, hours_24: true,
+            scene: "night".into(), change_every_minutes: 0, font: 0, clock_size_percent: 100.0, clock_height: 0.0, clock_color: "auto".into(), clock_opacity_percent: 40.0, hours_24: true,
             equalizer: true, equalizer_strength_percent: 50.0, weather: true, weather_city: "Amsterdam".into(), weather_position: None, main_monitor_only: false,
             language: "auto".into(), install_updates: false,
         }
@@ -42,6 +44,7 @@ impl Default for Config {
 impl Config {
     fn sane(mut self) -> Self {
         self.font = self.font.min(4);
+        self.change_every_minutes = self.change_every_minutes.min(7 * 1440);
         if self.clock_color.eq_ignore_ascii_case("#E4EEEA") { self.clock_color = "auto".into() } // the fixed colour of older versions
         self.clock_size_percent = self.clock_size_percent.clamp(40.0, 150.0);
         self.equalizer_strength_percent = self.equalizer_strength_percent.clamp(0.0, 100.0);
@@ -90,6 +93,18 @@ pub fn write_safely(p: PathBuf, text: &str) -> std::io::Result<()> {
     f.sync_all()?;
     drop(f);
     fs::rename(new, p)
+}
+/// Memory in MB: what the program holds, and how much of it is in RAM.
+pub fn memory() -> (usize, usize) {
+    use windows::Win32::System::{ProcessStatus::*, Threading::GetCurrentProcess};
+    let mut m = PROCESS_MEMORY_COUNTERS_EX { cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
+    unsafe { let _ = GetProcessMemoryInfo(GetCurrentProcess(), &mut m as *mut _ as *mut _, m.cb); }
+    (m.PrivateUsage >> 20, m.WorkingSetSize >> 20)
+}
+/// Gives back the RAM that was only needed for starting up or for loading a photo.
+pub fn free_memory() {
+    use windows::Win32::System::{ProcessStatus::K32EmptyWorkingSet, Threading::GetCurrentProcess};
+    unsafe { let _ = K32EmptyWorkingSet(GetCurrentProcess()); }
 }
 pub fn log(msg: &str) {
     let p = dir().join("log.txt");
