@@ -1,11 +1,12 @@
 //! Draws one monitor with Direct2D. All sizes are in `u`: 1% of the width of the (cover-fitted) photo.
-use crate::{audio::BANDS, config::Config, data, scenes::{hex, Scene, SCENES}};
+use crate::{audio::BANDS, config::Config, data, lang::Lang, scenes::{self, hex, Scene}};
 use image::{imageops, RgbaImage};
 use std::collections::HashMap;
 use ttf_parser::{Face, GlyphId, OutlineBuilder};
-use windows::core::{Interface, Result};
+use windows::core::{w, Interface, Result, HSTRING};
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::{Direct2D::{Common::*, *}, Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM};
 
 
@@ -31,7 +32,7 @@ impl Photo {
     pub fn tall(&self) -> f32 { 100.0 * self.sky.height() as f32 / self.sky.width() as f32 }
     pub fn low_top(&self) -> f32 { 100.0 * self.low as f32 / self.sky.width() as f32 }
     pub fn decode(scene: usize) -> image::ImageResult<Photo> {
-        let s = &SCENES[scene];
+        let s = &scenes::all()[scene];
         let mut sky = image::load_from_memory(s.photo)?.into_rgba8();
         for p in sky.pixels_mut() { p.0.swap(0, 2) } // Direct2D wants BGRA
         // The front is the same photo seen through a mask. Without a clock in between, the two add up to exactly
@@ -49,7 +50,7 @@ impl Photo {
 
 /// What to draw; everything that can change from frame to frame.
 pub struct Frame<'a> {
-    pub cfg: &'a Config, pub time: &'a str, pub date: &'a str,
+    pub cfg: &'a Config, pub lang: &'a Lang, pub time: &'a str, pub date: &'a str,
     /// The previous time and date while the new ones are coming in, and how far that is (0..1).
     pub old: Option<(&'a str, &'a str, f32)>,
     /// Seconds since the entrance began (large when it is long over), or 0..1 progress of the exit.
@@ -76,16 +77,18 @@ pub fn ease(t: f32) -> f32 {
     t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
 }
 
+/// Small text: outlines of the built-in font, or a Windows font for scripts that it doesn't have.
+enum Text { Shape(ID2D1PathGeometry), Layout(IDWriteTextLayout, f32) }
 struct Cell { ch: char, x: f32, shape: ID2D1PathGeometry }
 struct Clock { key: String, em: f32, cells: Vec<Cell>, brush: ID2D1LinearGradientBrush }
 
 /// The glow is computed on a small grid that covers the photo down to GLOW_H u, and drawn enlarged.
-const GLOW: (usize, usize) = (240, 96);
-const GLOW_H: f32 = 40.0;
+const GLOW: (usize, usize) = (240, 115);
+const GLOW_H: f32 = 48.0;
 
 pub struct Renderer {
     factory: ID2D1Factory, rt: ID2D1HwndRenderTarget, brush: ID2D1SolidColorBrush,
-    photo: Loaded, before: Option<Loaded>, text: HashMap<(usize, u32, String), (ID2D1PathGeometry, f32)>,
+    photo: Loaded, before: Option<Loaded>, write: IDWriteFactory, text: HashMap<(usize, u32, String), (Text, f32)>,
     clocks: Vec<Clock>, glow: ID2D1Bitmap, size: (f32, f32),
     /// Below 1 on narrow (portrait) screens, where the clock would not fit otherwise.
     fit: f32,
@@ -149,7 +152,7 @@ fn soften(v: &[f32], r: usize) -> Vec<f32> {
 }
 
 unsafe fn load(rt: &ID2D1HwndRenderTarget, photo: &Photo, (w, h): (f32, f32)) -> Result<Loaded> {
-    let (scene, tall) = (&SCENES[photo.scene], photo.tall());
+    let (scene, tall) = (&scenes::all()[photo.scene], photo.tall());
     // Cover the screen, like the "Fill" setting of a normal wallpaper.
     let u = w.max(h * 100.0 / tall) / 100.0;
     let bitmap = |img: &RgbaImage| -> Result<ID2D1Bitmap> {
@@ -166,12 +169,6 @@ unsafe fn load(rt: &ID2D1HwndRenderTarget, photo: &Photo, (w, h): (f32, f32)) ->
     // Very wide screens keep the date in view, and narrow ones the clock.
     let origin = ((w / 2.0 - scene.middle * u).clamp(w - 100.0 * u, 0.0), -((tall * u - h) * scene.anchor).min((scene.top - 4.5) * u).max(0.0));
     Ok(Loaded { scene, sky: bitmap(&photo.sky)?, front: bitmap(&photo.front)?, skyline: skyline(photo), u, tall, low_top: photo.low_top(), origin })
-}
-
-pub fn width(font: &[u8], s: &str, size: f32) -> f32 {
-    let face = Face::parse(font, 0).expect("built-in font");
-    let units: u32 = s.chars().filter_map(|c| face.glyph_hor_advance(face.glyph_index(c)?)).map(u32::from).sum();
-    units as f32 * size / face.units_per_em() as f32
 }
 
 impl Renderer {
@@ -192,7 +189,7 @@ impl Renderer {
             &D2D1_BITMAP_PROPERTIES { pixelFormat: bgra, dpiX: 96.0, dpiY: 96.0 })?;
         let brush = rt.CreateSolidColorBrush(&color([1.0; 3], 1.0), None)?;
         let fit = (size.0 / photo.u / 60.0).min(1.0);
-        Ok(Renderer { factory: factory.clone(), rt, brush, photo, before: None, text: HashMap::new(), clocks: vec![], glow, size, fit })
+        Ok(Renderer { factory: factory.clone(), write: DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?, rt, brush, photo, before: None, text: HashMap::new(), clocks: vec![], glow, size, fit })
     }
     /// Shows another wallpaper; the old one stays until `done` so it can fade out.
     pub unsafe fn show(&mut self, photo: &Photo) -> Result<()> {
@@ -209,32 +206,57 @@ impl Renderer {
         let (image, top) = if front { (&p.front, p.low_top) } else { (&p.sky, 0.0) };
         self.rt.DrawBitmap(image, Some(&rect(0.0, top * p.u, 100.0 * p.u, (p.tall - top) * p.u)), alpha, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
     }
-    /// Small text. x is the left edge, centre or right edge for align 0, 0.5 or 1; top is the top of the
-    /// line box. x, top and size are in u.
-    unsafe fn label(&mut self, font: &'static [u8], s: &str, x: f32, top: f32, size: f32, spacing: f32, align: f32, c: [f32; 3], a: f32) -> Result<()> {
+    /// Prepares small text and returns its width in u.
+    unsafe fn measure(&mut self, font: &'static [u8], s: &str, size: f32, spacing: f32) -> Result<f32> {
         let px = size * self.photo.u;
-        let face = Face::parse(font, 0).expect("built-in font");
         let key = (font.as_ptr() as usize, px.to_bits(), s.to_string());
+        if let Some((_, w)) = self.text.get(&key) { return Ok(w / self.photo.u) }
         if self.text.len() > 80 { self.text.clear() }
-        if !self.text.contains_key(&key) {
-            let k = px / face.units_per_em() as f32;
+        let face = Face::parse(font, 0).expect("built-in font");
+        let k = px / face.units_per_em() as f32;
+        let ids: Option<Vec<GlyphId>> = s.chars().map(|c| face.glyph_index(c)).collect();
+        let made = if let Some(ids) = ids {
             let (mut pen, mut glyphs) = (0.0, vec![]);
-            for id in s.chars().filter_map(|c| face.glyph_index(c)) {
+            for id in ids {
                 glyphs.push((id, pen, 0.0));
                 pen += face.glyph_hor_advance(id).unwrap_or(0) as f32 * k + spacing * px;
             }
-            let g = shape(&self.factory, &face, px, &glyphs)?;
-            self.text.insert(key.clone(), (g, pen));
-        }
-        let (g, w) = &self.text[&key];
-        let mut old = Matrix3x2::default();
-        self.rt.GetTransform(&mut old);
-        self.rt.SetTransform(&Matrix3x2 {
-            M31: old.M31 + x * self.photo.u - w * align, M32: old.M32 + top * self.photo.u + baseline(&face, px), ..old
-        });
+            (Text::Shape(shape(&self.factory, &face, px, &glyphs)?), pen)
+        } else {
+            let weight = if std::ptr::eq(font, MEDIUM) { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL };
+            let format = self.write.CreateTextFormat(w!("Segoe UI"), None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, px * 0.96, w!(""))?;
+            format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            let layout = self.write.CreateTextLayout(&HSTRING::from(s).as_wide(), &format, 10_000.0, px * 2.0)?;
+            let mut m = DWRITE_TEXT_METRICS::default();
+            layout.GetMetrics(&mut m)?;
+            if s.chars().any(|c| ('\u{590}'..='\u{8ff}').contains(&c)) {
+                // Hebrew, Arabic and Persian run from right to left, numbers included in the right order.
+                layout.SetMaxWidth(m.widthIncludingTrailingWhitespace.ceil())?;
+                layout.SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT)?;
+            }
+            (Text::Layout(layout, (px - m.height) / 2.0), m.widthIncludingTrailingWhitespace)
+        };
+        let w = made.1;
+        self.text.insert(key, made);
+        Ok(w / self.photo.u)
+    }
+    /// Small text. x is the left edge, centre or right edge for align 0, 0.5 or 1; top is the top of the
+    /// line box. x, top and size are in u.
+    unsafe fn label(&mut self, font: &'static [u8], s: &str, x: f32, top: f32, size: f32, spacing: f32, align: f32, c: [f32; 3], a: f32) -> Result<()> {
+        let u = self.photo.u;
+        let x = x * u - self.measure(font, s, size, spacing)? * u * align;
         self.brush.SetColor(&color(c, a));
-        self.rt.FillGeometry(g, &self.brush, None);
-        self.rt.SetTransform(&old);
+        match &self.text[&(font.as_ptr() as usize, (size * u).to_bits(), s.to_string())].0 {
+            Text::Shape(g) => {
+                let mut old = Matrix3x2::default();
+                self.rt.GetTransform(&mut old);
+                let line = baseline(&Face::parse(font, 0).expect("built-in font"), size * u);
+                self.rt.SetTransform(&Matrix3x2 { M31: old.M31 + x, M32: old.M32 + top * u + line, ..old });
+                self.rt.FillGeometry(g, &self.brush, None);
+                self.rt.SetTransform(&old);
+            }
+            Text::Layout(l, down) => self.rt.DrawTextLayout(pt(x, top * u + down), l, &self.brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT),
+        }
         Ok(())
     }
 
@@ -324,7 +346,8 @@ impl Renderer {
         let mut px = vec![0u8; w * h * 4];
         for x in 0..w {
             let v = level[x];
-            let (reach, light) = (1.2 + 7.5 * v, v * here * (0.16 + 0.5 * strength));
+            let reach = (1.2 + 7.5 * v) * (0.75 + 0.5 * strength);
+            let light = (v * (0.16 + 0.5 * strength) * self.photo.scene.power).min(0.95) * here;
             for y in 0..h {
                 let up = (self.photo.skyline[x] - (y as f32 + 0.5) / h as f32 * GLOW_H).max(0.0) / reach;
                 let a = light * (-up * up * 0.9 - up * 0.7).exp();
@@ -349,7 +372,7 @@ impl Renderer {
         let (s, l) = (self.photo.scene, self.photo.scene.layout(f.cfg, self.fit));
         let (ink, a) = (hex(s.text), f.presence(3.0) * (0.25 + 0.55 * s.opacity(f.cfg)));
         let extra = match &f.weather {
-            Some(w) if f.cfg.weather && s.weather.is_none() => format!("     {}°  {}", w.temp.round() as i32, data::describe(w.code, f.cfg.dutch())),
+            Some(w) if f.cfg.weather && s.weather.is_none() => format!("     {}°  {}", w.temp.round() as i32, f.lang.weather(w.code)),
             _ => String::new(),
         };
         let p = f.old.filter(|o| o.1 != f.date).map(|o| (o.1, ease(o.2)));
@@ -360,9 +383,9 @@ impl Renderer {
     unsafe fn weather(&mut self, f: &Frame) -> Result<()> {
         let (Some(w), Some(mid), true) = (&f.weather, self.photo.scene.weather, f.cfg.weather) else { return Ok(()) };
         let (bright, soft, a) = (hex(0xEEF4F1), hex(0x93A5A0), 0.85 * f.presence(5.0));
-        let (temp, sky) = (format!("{}°", w.temp.round() as i32), data::describe(w.code, f.cfg.dutch()));
-        let left = width(LIGHT, &temp, 2.5) + 0.8;
-        let x = self.photo.scene.middle - (left + width(MEDIUM, sky, 0.92).max(width(REGULAR, &w.place, 0.82))) / 2.0;
+        let (temp, sky) = (format!("{}°", w.temp.round() as i32), f.lang.weather(w.code));
+        let left = self.measure(LIGHT, &temp, 2.5, 0.0)? + 0.8;
+        let x = self.photo.scene.middle - (left + self.measure(MEDIUM, sky, 0.92, 0.0)?.max(self.measure(REGULAR, &w.place, 0.82, 0.0)?)) / 2.0;
         self.label(LIGHT, &temp, x, mid - 1.25, 2.5, 0.0, 0.0, bright, a)?;
         self.label(MEDIUM, sky, x + left, mid - 1.05, 0.92, 0.0, 0.0, bright, a)?;
         self.label(REGULAR, &w.place, x + left, mid + 0.18, 0.82, 0.0, 0.0, soft, a)
@@ -388,7 +411,7 @@ impl Renderer {
             self.heading(f)?;
             self.clock(f)?;
             self.picture(&self.photo, true, 1.0);
-            if !f.sky_only { self.weather(f)?; }
+            self.weather(f)?; // may lie partly inside the clip, so always
             self.fade(f)
         })();
         if f.sky_only { self.rt.PopAxisAlignedClip() }
